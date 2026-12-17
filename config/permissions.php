@@ -41,8 +41,10 @@ return [
     ['module' => 'enforcement', 'action' => 'record_visit', 'name' => 'enforcement.record_visit', 'description' => 'Record field visit'],
     ['module' => 'enforcement', 'action' => 'upload_evidence', 'name' => 'enforcement.upload_evidence', 'description' => 'Upload evidence'],
     ['module' => 'enforcement', 'action' => 'issue_warning', 'name' => 'enforcement.issue_warning', 'description' => 'Issue 30-day / 72-hour warning'],
-    ['module' => 'enforcement', 'action' => 'escalate', 'name' => 'enforcement.escalate', 'description' => 'Escalate case'],
-    ['module' => 'enforcement', 'action' => 'escalation_override', 'name' => 'enforcement.escalation_override', 'description' => 'Bypass the 72-hour eligibility wait when approving an escalation'],
+    ['module' => 'enforcement', 'action' => 'escalate', 'name' => 'enforcement.escalate', 'description' => 'Submit an eligible escalation request for Enforcement Manager review'],
+    ['module' => 'enforcement', 'action' => 'escalation_approve', 'name' => 'enforcement.escalation.approve', 'description' => 'Approve or reject an enforcement escalation request'],
+    ['module' => 'enforcement', 'action' => 'workflow_advance', 'name' => 'enforcement.workflow.advance', 'description' => 'Run an eligible automatic enforcement workflow step'],
+    ['module' => 'enforcement', 'action' => 'escalation_override', 'name' => 'enforcement.escalation_override', 'description' => 'Legacy escalation timing override; not used by the current approval workflow'],
     ['module' => 'enforcement', 'action' => 'org_manage', 'name' => 'enforcement.org.manage', 'description' => 'Manage Enforcement teams and officer memberships'],
     ['module' => 'enforcement', 'action' => 'org_recommend', 'name' => 'enforcement.org.recommend', 'description' => 'Recommend officer membership changes within supervised Enforcement teams'],
     ['module' => 'enforcement', 'action' => 'org_review', 'name' => 'enforcement.org.review', 'description' => 'Approve or reject Enforcement team and district structure changes'],
@@ -78,6 +80,7 @@ return [
     ['module' => 'staff', 'action' => 'edit', 'name' => 'staff.edit', 'description' => 'Edit staff'],
     ['module' => 'staff', 'action' => 'activate', 'name' => 'staff.activate', 'description' => 'Activate / deactivate staff'],
     ['module' => 'staff', 'action' => 'assign_role', 'name' => 'staff.assign_role', 'description' => 'Assign role to staff'],
+    ['module' => 'staff', 'action' => 'force_password_reset', 'name' => 'staff.force_password_reset', 'description' => 'Require a staff member to reset their password and revoke sessions'],
     ['module' => 'staff', 'action' => 'view_performance', 'name' => 'staff.view_performance', 'description' => 'View staff performance'],
 
     // RBAC
@@ -150,6 +153,12 @@ return [
     ['module' => 'targets', 'action' => 'edit', 'name' => 'targets.edit', 'description' => 'Edit staff target'],
     ['module' => 'targets', 'action' => 'approve', 'name' => 'targets.approve', 'description' => 'Approve staff target'],
     ['module' => 'targets', 'action' => 'refresh', 'name' => 'targets.refresh', 'description' => 'Refresh achieved metrics'],
+
+    // Unified Performance
+    ['module' => 'performance', 'action' => 'view', 'name' => 'performance.view', 'description' => 'View authorized unified performance information'],
+    ['module' => 'performance', 'action' => 'revenue_target_manage', 'name' => 'performance.revenue_target.manage', 'description' => 'Create or edit organizational revenue targets'],
+    ['module' => 'performance', 'action' => 'revenue_target_approve', 'name' => 'performance.revenue_target.approve', 'description' => 'Approve or archive organizational revenue targets'],
+    ['module' => 'performance', 'action' => 'export', 'name' => 'performance.export', 'description' => 'Export authorized performance reports'],
 
     // GPS / Property Location
     ['module' => 'gps', 'action' => 'capture', 'name' => 'gps.capture', 'description' => 'Capture GPS during an authorized field engagement'],

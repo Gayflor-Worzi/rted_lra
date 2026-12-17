@@ -2,14 +2,18 @@
 
 namespace Tests\Feature;
 
+use App\Models\EnforcementDistrict;
 use App\Models\Payment;
 use App\Models\PaymentVerification;
 use App\Models\PropertyBill;
+use App\Models\SavedReportConfiguration;
 use App\Models\StaffTarget;
 use App\Models\Task;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
+use PhpOffice\PhpSpreadsheet\IOFactory;
+use Tests\Feature\Concerns\LocalDemoUsers;
 use Tests\TestCase;
 
 /**
@@ -20,6 +24,7 @@ use Tests\TestCase;
  */
 class ReportingReconciliationTest extends TestCase
 {
+    use LocalDemoUsers;
     use RefreshDatabase;
 
     protected function setUp(): void
@@ -114,6 +119,433 @@ class ReportingReconciliationTest extends TestCase
 
         $queue = $this->getJson('/api/v1/reports/payment-queue?per_page=50')->assertOk()->json('data');
         $this->assertSame(PaymentVerification::count(), $queue['rows']['total'], 'The queue register must count every claim.');
+    }
+
+    public function test_report_quarter_filters_use_calendar_boundaries_and_validate_date_ranges(): void
+    {
+        $this->travelTo(now()->setDate(2026, 11, 7)->setTime(12, 0));
+        $ac = $this->assistantCommissioner();
+
+        foreach ([
+            ['2026/QPREV-1', '2026-07-01'],
+            ['2026/QPREV-2', '2026-09-30'],
+            ['2026/QCURR-1', '2026-10-01'],
+            ['2026/QCURR-2', '2026-12-31'],
+            ['2027/QNEXT-1', '2027-01-01'],
+        ] as [$document, $date]) {
+            $bill = $this->makeBill($document, 'REG-'.$document, 100, 'Unpaid');
+            $bill->forceFill([
+                'date_logged' => $date,
+                'recipient_type' => 'QuarterFilterTest',
+            ])->save();
+        }
+
+        Sanctum::actingAs($ac);
+
+        $currentQuarter = $this->getJson('/api/v1/reports/bills?filter=quarter&recipient_type=QuarterFilterTest')
+            ->assertOk()
+            ->json('data.rows');
+        $this->assertSame(2, $currentQuarter['total']);
+
+        $previousQuarter = $this->getJson('/api/v1/reports/bills?filter=previous_quarter&recipient_type=QuarterFilterTest')
+            ->assertOk()
+            ->json('data.rows');
+        $this->assertSame(2, $previousQuarter['total']);
+
+        $this->getJson('/api/v1/reports/bills?start_date=2026-12-01&end_date=2026-11-01')
+            ->assertUnprocessable();
+        $this->getJson('/api/v1/reports/bills?start_date=not-a-date')
+            ->assertUnprocessable();
+    }
+
+    public function test_register_reports_paginate_matching_records_and_exports_keep_the_full_dataset(): void
+    {
+        $ac = $this->assistantCommissioner();
+        for ($i = 1; $i <= 23; $i++) {
+            $bill = $this->makeBill('2026/PAGE-'.$i, 'REG-PAGE-'.$i, 100, 'Unpaid');
+            $bill->forceFill(['recipient_type' => 'PaginationTest'])->save();
+        }
+
+        Sanctum::actingAs($ac);
+
+        $page = $this->getJson('/api/v1/reports/bills?recipient_type=PaginationTest&per_page=10&page=3')
+            ->assertOk()
+            ->json('data.rows');
+        $this->assertSame(23, $page['total']);
+        $this->assertSame(3, $page['current_page']);
+        $this->assertCount(3, $page['data']);
+
+        $this->getJson('/api/v1/reports/bills?per_page=101')->assertUnprocessable();
+
+        $csv = $this->get('/api/v1/reports/bills/export?recipient_type=PaginationTest&format=csv')
+            ->assertOk()
+            ->getContent();
+        $this->assertSame(23, substr_count($csv, '2026/PAGE-'));
+
+        $selectedCsv = $this->get('/api/v1/reports/bills/export?recipient_type=PaginationTest&columns[]=property_id&columns[]=total_tax_due&format=csv')
+            ->assertOk()
+            ->getContent();
+        $stream = fopen('php://temp', 'r+');
+        fwrite($stream, substr($selectedCsv, 3));
+        rewind($stream);
+        $selectedRows = [];
+        while (($row = fgetcsv($stream)) !== false) {
+            $selectedRows[] = $row;
+        }
+        fclose($stream);
+        $this->assertSame(['Property ID', 'Total Due'], $selectedRows[0]);
+        $this->assertCount(24, $selectedRows);
+    }
+
+    public function test_register_and_analytics_xlsx_exports_include_summaries_and_records(): void
+    {
+        $this->travelTo(now()->setDate(2026, 11, 7)->setTime(12, 0));
+        $bill = $this->makeBill('XLSX-REPORT-1', 'REG-XLSX-1', 425, 'Unpaid');
+        $bill->forceFill([
+            'recipient_type' => 'XlsxExportTest',
+            'property_classification' => 'XlsxExportTest',
+            'taxpayer_name' => 'Liberia Property Holdings and Development Corporation Example Taxpayer',
+            'property_address' => '12 Broad Street, Mamba Point, Monrovia, Montserrado County',
+        ])->save();
+
+        Sanctum::actingAs($this->assistantCommissioner());
+
+        $registerResponse = $this->get('/api/v1/reports/bills/export?recipient_type=XlsxExportTest&format=xlsx')
+            ->assertOk();
+        $this->assertSame(
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            $registerResponse->baseResponse->headers->get('Content-Type'),
+        );
+        $sampleDirectory = getenv('RETD_EXPORT_SAMPLE_DIR');
+        if ($sampleDirectory && is_dir($sampleDirectory)) {
+            $this->assertTrue(copy(
+                $registerResponse->baseResponse->getFile()->getPathname(),
+                $sampleDirectory.DIRECTORY_SEPARATOR.'RETD_Operational_Register_Sample.xlsx'
+            ));
+            $csv = $this->get('/api/v1/reports/bills/export?recipient_type=XlsxExportTest&format=csv')
+                ->assertOk()
+                ->getContent();
+            $this->assertNotFalse(file_put_contents(
+                $sampleDirectory.DIRECTORY_SEPARATOR.'RETD_Operational_Register_Sample.csv',
+                $csv
+            ));
+            $pdf = $this->get('/api/v1/reports/bills/export?recipient_type=XlsxExportTest&format=pdf')
+                ->assertOk()
+                ->getContent();
+            $this->assertNotFalse(file_put_contents(
+                $sampleDirectory.DIRECTORY_SEPARATOR.'RETD_Operational_Register_Sample.pdf',
+                $pdf
+            ));
+        }
+        $registerPath = $registerResponse->baseResponse->getFile()->getPathname();
+        $workbook = IOFactory::load($registerPath);
+        $details = $workbook->getSheetByName('Detailed Records');
+        $this->assertNotNull($details);
+        $this->assertSame('A2', $details->getFreezePane());
+        $this->assertCount(1, $details->getTableCollection());
+        $this->assertSame('XLSX-REPORT-1', $details->getCell('C2')->getValue());
+        $this->assertSame(425.0, $details->getCell('E2')->getValue());
+        $this->assertStringContainsString('$', $details->getCell('E2')->getStyle()->getNumberFormat()->getFormatCode());
+        $this->assertNotEmpty($details->getStyle('F2')->getConditionalStyles());
+        $workbook->disconnectWorksheets();
+
+        $registerParts = $this->readXlsxParts($registerResponse, [
+            'xl/workbook.xml',
+            'xl/sharedStrings.xml',
+            'xl/worksheets/sheet1.xml',
+            'xl/worksheets/sheet2.xml',
+        ]);
+        $this->assertStringContainsString('Summary', $registerParts['xl/workbook.xml']);
+        $this->assertStringContainsString('Detailed Records', $registerParts['xl/workbook.xml']);
+        $this->assertStringContainsString('Total bills', $registerParts['xl/sharedStrings.xml']);
+        $this->assertStringContainsString('XLSX-REPORT-1', $registerParts['xl/sharedStrings.xml']);
+
+        $analyticsResponse = $this->get('/api/v1/dashboard/analytics/export?metric=bills&range=custom&from=2026-11-07&to=2026-11-07&compare=previous&format=xlsx')
+            ->assertOk();
+        $analyticsReader = IOFactory::createReader('Xlsx');
+        $analyticsReader->setIncludeCharts(true);
+        $analyticsWorkbook = $analyticsReader->load($analyticsResponse->baseResponse->getFile()->getPathname());
+        $this->assertCount(1, $analyticsWorkbook->getSheetByName('Distribution')->getChartCollection());
+        $this->assertCount(1, $analyticsWorkbook->getSheetByName('Breakdown')->getChartCollection());
+        $analyticsWorkbook->disconnectWorksheets();
+        $analyticsParts = $this->readXlsxParts($analyticsResponse, [
+            'xl/workbook.xml',
+            'xl/sharedStrings.xml',
+            'xl/worksheets/sheet1.xml',
+            'xl/worksheets/sheet4.xml',
+        ]);
+        $this->assertStringContainsString('Distribution', $analyticsParts['xl/workbook.xml']);
+        $this->assertStringContainsString('Breakdown', $analyticsParts['xl/workbook.xml']);
+        $this->assertStringContainsString('Details', $analyticsParts['xl/workbook.xml']);
+        $this->assertStringContainsString('Previous same-length period', $analyticsParts['xl/sharedStrings.xml']);
+        $this->assertStringContainsString('XLSX-REPORT-1', $analyticsParts['xl/sharedStrings.xml']);
+    }
+
+    public function test_analytics_exports_all_filtered_records_beyond_the_visible_page(): void
+    {
+        $this->travelTo(now()->setDate(2026, 11, 7)->setTime(12, 0));
+        $ac = $this->assistantCommissioner();
+        for ($i = 1; $i <= 15; $i++) {
+            $bill = $this->makeBill('ANALYTICS-FULL-'.$i, 'REG-ANALYTICS-FULL-'.$i, 100 + $i, 'Unpaid');
+            $bill->forceFill(['property_classification' => 'AnalyticsFullExportTest'])->save();
+        }
+
+        Sanctum::actingAs($ac);
+        $dashboard = $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=custom&from=2026-11-07&to=2026-11-07&property_classification=AnalyticsFullExportTest&per_page=5')
+            ->assertOk()
+            ->json('data.records');
+        $this->assertSame(15, $dashboard['total']);
+        $this->assertCount(5, $dashboard['rows']);
+
+        $csv = $this->get('/api/v1/dashboard/analytics/export?metric=bills&range=custom&from=2026-11-07&to=2026-11-07&property_classification=AnalyticsFullExportTest&per_page=5&format=csv')
+            ->assertOk()
+            ->getContent();
+        $this->assertSame("\xEF\xBB\xBF", substr($csv, 0, 3));
+        $stream = fopen('php://temp', 'r+');
+        fwrite($stream, substr($csv, 3));
+        rewind($stream);
+        $csvRows = [];
+        while (($row = fgetcsv($stream)) !== false) {
+            $csvRows[] = $row;
+        }
+        fclose($stream);
+        $this->assertCount(16, $csvRows);
+        $this->assertSame('ANALYTICS-FULL-15', $csvRows[1][0]);
+    }
+
+    private function readXlsxParts($response, array $members): array
+    {
+        $path = $response->baseResponse->getFile()->getPathname();
+        $archive = new \ZipArchive;
+        $opened = $archive->open($path);
+
+        try {
+            $this->assertSame(true, $opened, 'The downloaded workbook must be a readable ZIP archive.');
+            $parts = [];
+            foreach ($members as $member) {
+                $content = $archive->getFromName($member);
+                $this->assertNotFalse($content, "The workbook must contain {$member}.");
+                $parts[$member] = $content;
+            }
+
+            return $parts;
+        } finally {
+            if ($opened === true) {
+                $archive->close();
+            }
+            if (is_file($path)) {
+                unlink($path);
+            }
+        }
+    }
+
+    public function test_register_sorting_is_validated_and_applies_to_the_list_and_export(): void
+    {
+        $ac = $this->assistantCommissioner();
+        foreach ([
+            ['SORT-LOW', 'REG-SORT-LOW', 100],
+            ['SORT-HIGH', 'REG-SORT-HIGH', 900],
+            ['SORT-MID', 'REG-SORT-MID', 500],
+        ] as [$document, $propertyId, $total]) {
+            $bill = $this->makeBill($document, $propertyId, $total, 'Unpaid');
+            $bill->forceFill(['recipient_type' => 'SortTest'])->save();
+        }
+
+        Sanctum::actingAs($ac);
+
+        $rows = $this->getJson('/api/v1/reports/bills?recipient_type=SortTest&sort_by=total_tax_due&sort_direction=asc')
+            ->assertOk()
+            ->json('data.rows.data');
+        $this->assertSame(['REG-SORT-LOW', 'REG-SORT-MID', 'REG-SORT-HIGH'], array_column($rows, 'property_id'));
+
+        $csv = $this->get('/api/v1/reports/bills/export?recipient_type=SortTest&sort_by=total_tax_due&sort_direction=asc&format=csv')
+            ->assertOk()
+            ->getContent();
+        $this->assertLessThan(strpos($csv, 'REG-SORT-MID'), strpos($csv, 'REG-SORT-LOW'));
+        $this->assertLessThan(strpos($csv, 'REG-SORT-HIGH'), strpos($csv, 'REG-SORT-MID'));
+
+        $this->getJson('/api/v1/reports/bills?sort_by=not-a-column&sort_direction=asc')->assertUnprocessable();
+        $this->getJson('/api/v1/reports/bills?sort_by=total_tax_due&sort_direction=sideways')->assertUnprocessable();
+    }
+
+    public function test_analytics_periods_use_calendar_quarters_and_validate_custom_ranges(): void
+    {
+        $this->travelTo(now()->setDate(2019, 11, 7)->setTime(12, 0));
+        $ac = $this->assistantCommissioner();
+
+        foreach ([
+            ['2019/ANPREV', '2019-09-30'],
+            ['2019/ANCURR', '2019-10-01'],
+        ] as [$document, $date]) {
+            $bill = $this->makeBill($document, 'REG-'.$document, 100, 'Unpaid');
+            $bill->forceFill([
+                'date_logged' => $date,
+                'recipient_type' => 'AnalyticsQuarterTest',
+            ])->save();
+        }
+
+        Sanctum::actingAs($ac);
+
+        $current = $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=quarter')
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(['2019-10-01', '2019-11-07'], [$current['meta']['range']['start'], $current['meta']['range']['end']]);
+        $this->assertSame(1, collect($current['kpis'])->firstWhere('key', 'total')['value']);
+
+        $previous = $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=previous_quarter')
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(['2019-07-01', '2019-09-30'], [$previous['meta']['range']['start'], $previous['meta']['range']['end']]);
+
+        $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=custom&from=2019-12-01&to=2019-11-01')
+            ->assertUnprocessable();
+        $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=custom&from=invalid')
+            ->assertUnprocessable();
+    }
+
+    public function test_analytics_can_compare_kpis_with_the_previous_same_length_period(): void
+    {
+        $this->travelTo(now()->setDate(2019, 11, 7)->setTime(12, 0));
+        $ac = $this->assistantCommissioner();
+
+        foreach ([
+            ['CMP-CURRENT', 'REG-CMP-CURRENT', '2019-11-05'],
+            ['CMP-PREV-1', 'REG-CMP-PREV-1', '2019-11-02'],
+            ['CMP-PREV-2', 'REG-CMP-PREV-2', '2019-11-04'],
+        ] as [$document, $propertyId, $date]) {
+            $bill = $this->makeBill($document, $propertyId, 100, 'Unpaid');
+            $bill->forceFill(['date_logged' => $date])->save();
+        }
+
+        Sanctum::actingAs($ac);
+
+        $response = $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=custom&from=2019-11-05&to=2019-11-07&compare=previous')
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(1, collect($response['kpis'])->firstWhere('key', 'total')['value']);
+        $this->assertSame(['2019-11-02', '2019-11-04'], [
+            $response['comparison']['range']['start'],
+            $response['comparison']['range']['end'],
+        ]);
+        $this->assertSame(2, collect($response['comparison']['kpis'])->firstWhere('key', 'total')['value']);
+
+        $csv = $this->get('/api/v1/dashboard/analytics/export?metric=bills&range=custom&from=2019-11-05&to=2019-11-07&compare=previous&format=csv')
+            ->assertOk()
+            ->getContent();
+        $this->assertStringContainsString('Document #', $csv);
+        $this->assertStringContainsString('CMP-CURRENT', $csv);
+        $this->assertStringNotContainsString('Previous same-length period', $csv);
+
+        $this->getJson('/api/v1/dashboard/analytics?metric=bills&compare=unsupported')
+            ->assertUnprocessable();
+    }
+
+    public function test_bill_analytics_groups_and_drills_by_assigned_tax_district(): void
+    {
+        $this->travelTo(now()->setDate(2026, 11, 7)->setTime(12, 0));
+        $ac = $this->assistantCommissioner();
+        $district = EnforcementDistrict::create(['name' => 'Reporting Test District']);
+
+        $assignedBill = $this->makeBill('GEO-ASSIGNED', 'REG-GEO-ASSIGNED', 300, 'Unpaid');
+        $assignedBill->forceFill([
+            'property_classification' => 'GeographyReportTest',
+            'primary_tax_district_id' => $district->id,
+        ])->save();
+        $unassignedBill = $this->makeBill('GEO-UNASSIGNED', 'REG-GEO-UNASSIGNED', 200, 'Unpaid');
+        $unassignedBill->forceFill(['property_classification' => 'GeographyReportTest'])->save();
+
+        Sanctum::actingAs($ac);
+
+        $analytics = $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=custom&from=2026-11-07&to=2026-11-07&property_classification=GeographyReportTest&group_by=district')
+            ->assertOk()
+            ->json('data');
+        $labels = array_column($analytics['bar']['data'], 'label');
+        sort($labels);
+        $this->assertSame(['Reporting Test District', 'Unassigned / no district'], $labels);
+        $this->assertEquals([1, 1], array_column($analytics['bar']['data'], 'value'));
+
+        $drilldown = $this->getJson('/api/v1/dashboard/analytics?metric=bills&range=custom&from=2026-11-07&to=2026-11-07&property_classification=GeographyReportTest&record_dim=district&record_value=Reporting%20Test%20District')
+            ->assertOk()
+            ->json('data.records');
+        $this->assertSame(1, $drilldown['total']);
+        $this->assertSame('REG-GEO-ASSIGNED', $drilldown['rows'][0][1]);
+    }
+
+    public function test_saved_report_configurations_are_validated_and_private_to_the_owner(): void
+    {
+        $ac = $this->assistantCommissioner();
+        $valuationManager = User::where('email', 'val.manager@test.lra')->firstOrFail();
+
+        Sanctum::actingAs($ac);
+        $saved = $this->postJson('/api/v1/reports/saved', [
+            'name' => 'District comparison',
+            'report_type' => 'analytics',
+            'report_key' => 'bills',
+            'configuration' => [
+                'range' => 'quarter',
+                'groupBy' => 'district',
+                'compare' => true,
+            ],
+        ])->assertCreated()
+            ->assertJsonPath('data.name', 'District comparison')
+            ->assertJsonPath('data.configuration.groupBy', 'district')
+            ->json('data');
+
+        $this->getJson('/api/v1/reports/saved?report_type=analytics&report_key=bills')
+            ->assertOk()
+            ->assertJsonCount(1, 'data');
+
+        $this->postJson('/api/v1/reports/saved', [
+            'name' => 'Default bills register',
+            'report_type' => 'register',
+            'report_key' => 'bills',
+            'configuration' => [
+                'quick' => '',
+                'startDate' => '',
+                'endDate' => '',
+                'filters' => [],
+                'sort' => ['key' => '', 'direction' => 'asc'],
+                'columns' => ['property_id', 'tin'],
+            ],
+        ])->assertCreated();
+
+        $this->putJson('/api/v1/reports/saved/'.$saved['id'], [
+            'name' => 'Updated district comparison',
+            'report_type' => 'analytics',
+            'report_key' => 'bills',
+            'configuration' => ['range' => 'previous_quarter', 'groupBy' => 'district'],
+        ])->assertOk()->assertJsonPath('data.name', 'Updated district comparison');
+
+        $this->postJson('/api/v1/reports/saved', [
+            'name' => 'Invalid report',
+            'report_type' => 'analytics',
+            'report_key' => 'bills',
+            'configuration' => ['unknown_filter' => 'value'],
+        ])->assertUnprocessable();
+        $this->postJson('/api/v1/reports/saved', [
+            'name' => 'Invalid date range',
+            'report_type' => 'analytics',
+            'report_key' => 'bills',
+            'configuration' => [
+                'range' => 'custom',
+                'from' => '2026-12-01',
+                'to' => '2026-11-01',
+            ],
+        ])->assertUnprocessable();
+
+        Sanctum::actingAs($valuationManager);
+        $this->getJson('/api/v1/reports/saved?report_type=analytics&report_key=bills')
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
+        $this->putJson('/api/v1/reports/saved/'.$saved['id'], [
+            'name' => 'Attempted update',
+            'report_type' => 'analytics',
+            'report_key' => 'bills',
+            'configuration' => ['range' => 'month'],
+        ])->assertNotFound();
+        $this->deleteJson('/api/v1/reports/saved/'.$saved['id'])->assertNotFound();
+
+        $this->assertSame(2, SavedReportConfiguration::count());
     }
 
     public function test_kpi_summary_reconciles_to_authoritative_counts(): void
@@ -276,5 +708,166 @@ class ReportingReconciliationTest extends TestCase
         $officer->syncPermissionOverrides(['tasks.view_own' => false]);
         $this->getJson('/api/v1/reports/my/tasks')->assertForbidden();
         $this->getJson('/api/v1/reports/my/performance')->assertOk();
+    }
+
+    public function test_task_drill_uses_operational_scope_and_reconciles_status_and_date_filters(): void
+    {
+        $manager = User::where('email', 'account.manager@test.lra')->firstOrFail();
+        $officer = User::where('email', 'account.officer@test.lra')->firstOrFail();
+        $outsideOfficer = User::where('email', 'enf.officer@test.lra')->firstOrFail();
+
+        $pending = Task::create([
+            'task_reference' => 'TASK-DRILL-PENDING',
+            'task_type' => Task::TYPE_OTHER,
+            'section' => 'Account & Record',
+            'assigned_to' => $officer->id,
+            'assigned_by' => $manager->id,
+            'status' => 'Assigned',
+            'due_date' => now()->subDay()->toDateString(),
+            'created_at' => now()->subDays(2),
+            'remarks' => 'Reconcile an assigned task.',
+        ]);
+        $pending->forceFill(['created_at' => now()->subDays(2)])->saveQuietly();
+        $completed = Task::create([
+            'task_reference' => 'TASK-DRILL-COMPLETED',
+            'task_type' => Task::TYPE_OTHER,
+            'section' => 'Account & Record',
+            'assigned_to' => $officer->id,
+            'assigned_by' => $manager->id,
+            'status' => 'Closed',
+            'due_date' => now()->subDays(2)->toDateString(),
+            'completed_at' => now()->subDay(),
+        ]);
+        $completed->forceFill(['created_at' => now()])->saveQuietly();
+        $restrictedType = Task::create([
+            'task_reference' => 'TASK-DRILL-RESTRICTED-TYPE',
+            'task_type' => Task::TYPE_VALUATION,
+            'section' => 'Valuation',
+            'assigned_to' => $officer->id,
+            'status' => 'Assigned',
+        ]);
+        $outsideScope = Task::create([
+            'task_reference' => 'TASK-DRILL-OUTSIDE-SCOPE',
+            'task_type' => Task::TYPE_OTHER,
+            'section' => 'Enforcement',
+            'assigned_to' => $outsideOfficer->id,
+            'status' => 'Assigned',
+        ]);
+
+        Sanctum::actingAs($manager);
+
+        $all = $this->getJson('/api/v1/dashboard/drill?table=tasks&per_page=100')
+            ->assertOk()
+            ->json('data');
+        $allIds = collect($all['data'])->pluck('id')->all();
+        $this->assertSame(2, $all['total']);
+        $this->assertEqualsCanonicalizing([$pending->id, $completed->id], $allIds);
+        $this->assertNotContains($restrictedType->id, $allIds);
+        $this->assertNotContains($outsideScope->id, $allIds);
+        $this->assertSame($officer->full_name, collect($all['data'])->firstWhere('id', $pending->id)['assigned_to']);
+        $this->assertSame($manager->full_name, collect($all['data'])->firstWhere('id', $pending->id)['assigned_by']);
+        $this->assertSame('Bill Delivery', collect($all['data'])->firstWhere('id', $pending->id)['stage']);
+        $this->assertSame('Reconcile an assigned task.', collect($all['data'])->firstWhere('id', $pending->id)['remarks']);
+        $this->getJson('/api/v1/tasks/'.$pending->id)
+            ->assertOk()
+            ->assertJsonPath('data.task_reference', $pending->task_reference);
+
+        $analytics = $this->getJson('/api/v1/dashboard/analytics?metric=tasks&range=month')
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(2, collect($analytics['kpis'])->firstWhere('key', 'total')['value']);
+        $this->assertSame(1, collect($analytics['kpis'])->firstWhere('key', 'overdue')['value']);
+
+        $pendingRows = $this->getJson('/api/v1/dashboard/drill?table=tasks&status_group=pending')->assertOk()->json('data');
+        $this->assertSame(1, $pendingRows['total'], 'Pending drill filter should return only the assigned task.');
+        $this->assertSame($pending->task_reference, $pendingRows['data'][0]['task_reference']);
+
+        $completedRows = $this->getJson('/api/v1/dashboard/drill?table=tasks&status_group=completed')->assertOk()->json('data');
+        $this->assertSame(1, $completedRows['total'], 'Completed drill filter should return the settled task.');
+        $this->assertSame($completed->task_reference, $completedRows['data'][0]['task_reference']);
+
+        $overdueRows = $this->getJson('/api/v1/dashboard/drill?table=tasks&status_group=overdue')->assertOk()->json('data');
+        $this->assertSame(1, $overdueRows['total'], 'Overdue drill filter should use the operational task overdue scope.');
+        $this->assertSame($pending->task_reference, $overdueRows['data'][0]['task_reference']);
+
+        $dateRows = $this->getJson('/api/v1/dashboard/drill?table=tasks&assigned_to='.$officer->id.'&date_col=created_at&from='.now()->subDay()->toDateString())
+            ->assertOk()
+            ->json('data');
+        $this->assertSame(1, $dateRows['total'], 'Created-date filtering should exclude tasks created before the selected range.');
+        $this->assertSame($completed->task_reference, $dateRows['data'][0]['task_reference']);
+
+        $this->getJson('/api/v1/dashboard/drill?table=tasks&date_col=remarks')
+            ->assertUnprocessable();
+        $this->getJson('/api/v1/dashboard/drill?table=tasks&assigned_to='.$outsideOfficer->id)
+            ->assertJsonPath('data.total', 0);
+        $this->getJson('/api/v1/tasks/'.$outsideScope->id)
+            ->assertForbidden();
+    }
+
+    public function test_task_drill_respects_team_scope_for_supervisors(): void
+    {
+        $supervisor = $this->localEnforcementSupervisor();
+        $officer = User::where('email', 'enf.officer@test.lra')->firstOrFail();
+        $outsideOfficer = User::where('email', 'account.officer@test.lra')->firstOrFail();
+        $teamTask = Task::create([
+            'task_reference' => 'TASK-DRILL-TEAM',
+            'task_type' => Task::TYPE_BILL_DELIVERY,
+            'section' => 'Enforcement',
+            'assigned_to' => $officer->id,
+            'assigned_by' => $supervisor->id,
+            'status' => 'Delivered',
+        ]);
+        Task::create([
+            'task_reference' => 'TASK-DRILL-OUTSIDE-TEAM',
+            'task_type' => Task::TYPE_OTHER,
+            'section' => 'Account & Record',
+            'assigned_to' => $outsideOfficer->id,
+            'status' => 'Assigned',
+        ]);
+
+        Sanctum::actingAs($supervisor);
+        $response = $this->getJson('/api/v1/dashboard/drill?table=tasks&per_page=100')
+            ->assertOk()
+            ->json('data');
+
+        $this->assertSame(1, $response['total']);
+        $this->assertSame($teamTask->task_reference, $response['data'][0]['task_reference']);
+    }
+
+    public function test_payment_analytics_uses_the_same_authorized_bill_scope_as_the_payment_register(): void
+    {
+        $officer = User::where('email', 'account.officer@test.lra')->firstOrFail();
+        $manager = User::where('email', 'account.manager@test.lra')->firstOrFail();
+        $ownBill = $this->makeBill('2026/CLAIM-OWN', 'REG-CLAIM-OWN', 100, 'Unpaid');
+        $ownBill->update(['account_staff_id' => $officer->id]);
+        $otherBill = $this->makeBill('2026/CLAIM-OTHER', 'REG-CLAIM-OTHER', 200, 'Unpaid');
+        $otherBill->update(['account_staff_id' => $manager->id]);
+
+        foreach ([
+            [$ownBill, $officer],
+            [$otherBill, $manager],
+        ] as [$bill, $claimer]) {
+            PaymentVerification::create([
+                'bill_id' => $bill->id,
+                'claimed_by' => $claimer->id,
+                'property_id' => $bill->property_id,
+                'document_number' => $bill->document_number,
+                'receipt_number' => 'CLAIM-'.$bill->id,
+                'receipt_bill_number' => $bill->document_number,
+                'amount_claimed' => 50,
+                'payment_period' => '2026',
+                'receipt_date' => now()->toDateString(),
+                'match_status' => PaymentVerification::MATCH_PENDING,
+                'verification_status' => PaymentVerification::STATUS_PENDING,
+            ]);
+        }
+
+        Sanctum::actingAs($officer);
+        $analytics = $this->getJson('/api/v1/dashboard/analytics?metric=payments&range=month')
+            ->assertOk()
+            ->json('data');
+
+        $this->assertSame(1, collect($analytics['kpis'])->firstWhere('key', 'total')['value']);
+        $this->assertSame(1, collect($analytics['kpis'])->firstWhere('key', 'pending')['value']);
     }
 }

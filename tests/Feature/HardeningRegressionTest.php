@@ -246,6 +246,7 @@ class HardeningRegressionTest extends TestCase
             'delivery_status' => PropertyBill::DELIVERY_STAGES[0],
             'case_status' => PropertyBill::CASE_STATUSES[0],
             'date_logged' => now()->toDateString(),
+            'account_staff_id' => $managed->id,
         ]);
 
         Storage::disk('local')->put('evidence/r/receipt-test.png', 'receipt-bytes');

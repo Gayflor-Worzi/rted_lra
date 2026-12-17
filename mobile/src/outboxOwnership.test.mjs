@@ -6,6 +6,7 @@ import {
   getOutboxCounts,
   getOutboxRow,
   getOutboxRows,
+  hasOutboxDependents,
   hasSyncIdentity,
   insertOutbox,
   insertOutboxBundle,
@@ -16,6 +17,7 @@ import {
   migrateOutboxOwnership,
   pruneOutbox,
 } from './outboxStore.mjs'
+import { authorizationFailureMessage, outboxStatusLabel } from './outboxStatus.mjs'
 
 describe('offline outbox account isolation', () => {
   let connection
@@ -94,6 +96,43 @@ describe('offline outbox account isolation', () => {
     assert.equal(failed.attempts, 1)
   })
 
+  it('preserves the full rejected submission and exposes authorization rejection status', async () => {
+    const payload = { task_id: 17, notes: 'Keep this queued', encrypted_evidence_ref: 'evidence-1' }
+    await insertOutbox(db, 'user-a', 'engagement', payload, '', 'TX-REJECTED')
+    const row = await getOutboxRow(db, 1, 'user-a')
+    const rejection = authorizationFailureMessage(403, 'Task is outside your data scope.')
+
+    await markOutboxFailed(db, row.id, rejection, 'user-a')
+
+    const failed = await getOutboxRow(db, row.id, 'user-a')
+    assert.equal(failed.status, 'failed')
+    assert.deepEqual(JSON.parse(failed.payload), { ...payload, local_transaction_id: 'TX-REJECTED' })
+    assert.match(failed.last_error, /^Authorization rejected \(HTTP 403\):/)
+    assert.equal(outboxStatusLabel(failed.status, failed.last_error), 'Authorization Rejected')
+  })
+
+  it('retains linked formal notice execution details and transaction identity for retry', async () => {
+    const payload = {
+      task_id: 17,
+      activity_category: 'formal_action_execution',
+      formal_action_request_id: 91,
+      taxpayer_response: 'refuse',
+      proof_photo: 'encrypted-evidence-reference',
+    }
+    await insertOutbox(db, 'user-a', 'activity', payload, '', 'TX-FORMAL-EXECUTION')
+    const firstAttempt = await getOutboxRow(db, 1, 'user-a')
+
+    await markOutboxFailed(db, firstAttempt.id, 'Connection unavailable', 'user-a')
+    const retry = await getOutboxRow(db, firstAttempt.id, 'user-a')
+
+    assert.deepEqual(JSON.parse(retry.payload), {
+      ...payload,
+      local_transaction_id: 'TX-FORMAL-EXECUTION',
+    })
+    assert.equal(retry.status, 'failed')
+    assert.equal(retry.local_transaction_id, 'TX-FORMAL-EXECUTION')
+  })
+
   it('records server confirmation without pruning unsynchronized submissions', async () => {
     await insertOutbox(db, 'user-a', 'receipt', { receipt_number: 'REC-1' }, '', 'TX-RECEIPT')
     await insertOutbox(db, 'user-a', 'visit', { notes: 'pending visit' }, '', 'TX-VISIT')
@@ -142,6 +181,57 @@ describe('offline outbox account isolation', () => {
     assert.equal(rows[1].parent_transaction_id, 'TX-VALUATION')
     assert.equal(JSON.parse(rows[1].payload)._parent_field, 'valuation_id')
     assert.equal(rows.every((row) => row.owner_user_id === 'user-a'), true)
+  })
+
+  it('retains a legacy engagement retry with its task, transaction id, and visit evidence dependency', async () => {
+    await insertOutboxBundle(db, 'user-a', 'engagement', {
+      task_id: 17,
+      bill_id: 29,
+      engagement_type: 'bill_delivered',
+      outcome: 'delivered',
+      recipient_name: 'Taxpayer',
+    }, [{
+      kind: 'evidence',
+      parentField: 'visit_id',
+      payload: { task_id: 17, bill_id: 29, data_uri: 'data:image/jpeg;base64,ZmFrZQ==' },
+    }], 'TX-LEGACY-ENGAGEMENT', () => 'TX-LEGACY-EVIDENCE')
+
+    const [parent, evidence] = await getOutboxRows(db, 'user-a')
+    assert.equal(parent.kind, 'engagement')
+    assert.deepEqual(JSON.parse(parent.payload), {
+      task_id: 17,
+      bill_id: 29,
+      engagement_type: 'bill_delivered',
+      outcome: 'delivered',
+      recipient_name: 'Taxpayer',
+      local_transaction_id: 'TX-LEGACY-ENGAGEMENT',
+    })
+    assert.equal(evidence.parent_transaction_id, 'TX-LEGACY-ENGAGEMENT')
+    assert.equal(JSON.parse(evidence.payload)._parent_field, 'visit_id')
+
+    await markOutboxFailed(db, parent.id, 'Temporary server rejection', 'user-a')
+    const retry = await getOutboxRow(db, parent.id, 'user-a')
+    assert.equal(retry.status, 'failed')
+    assert.equal(JSON.parse(retry.payload).task_id, 17)
+    assert.equal(JSON.parse(retry.payload).local_transaction_id, 'TX-LEGACY-ENGAGEMENT')
+    assert.equal((await getOutboxRows(db, 'user-a')).length, 2)
+  })
+
+  it('prevents removing a queued parent while its dependent evidence remains', async () => {
+    await insertOutboxBundle(db, 'user-a', 'discovery', { property_address: 'Offline property' }, [{
+      kind: 'evidence',
+      parentField: 'discovery_id',
+      payload: { data_uri: 'data:image/jpeg;base64,ZmFrZQ==' },
+    }], 'TX-DISCOVERY', () => 'TX-EVIDENCE')
+
+    assert.equal(await hasOutboxDependents(db, 1, 'user-a'), true)
+    assert.equal(await deleteOutboxRow(db, 1, 'user-a'), false)
+    assert.equal((await getOutboxRows(db, 'user-a')).length, 2)
+
+    assert.equal(await deleteOutboxRow(db, 2, 'user-a'), true)
+    assert.equal(await hasOutboxDependents(db, 1, 'user-a'), false)
+    assert.equal(await deleteOutboxRow(db, 1, 'user-a'), true)
+    assert.deepEqual(await getOutboxRows(db, 'user-a'), [])
   })
 
   it('rolls back the entire offline bundle if a child cannot be queued', async () => {

@@ -65,6 +65,7 @@ class ManagerDashboardTest extends TestCase
             'tax_amount' => $total,
             'payment_status' => 'Unpaid',
             'case_status' => 'Logged',
+            'account_staff_id' => $this->accountManager()->id,
         ]);
     }
 
@@ -191,6 +192,13 @@ class ManagerDashboardTest extends TestCase
             $categoryCounts->all()
         );
         $this->assertSame($delivery['center'], $categoryCounts->sum());
+        $monthly = collect($data['monthly'])->keyBy('key');
+        $this->assertSame(3, $monthly['delivery_attempts_period']['value']);
+        $this->assertSame('Unsuccessful Delivery Attempts', $monthly['delivery_attempts_period']['label']);
+        $fieldActivity = collect($data['field_activity'])->keyBy('label');
+        $this->assertSame(1, $fieldActivity['Delivered']['count']);
+        $this->assertSame(3, $fieldActivity['Unsuccessful Delivery Attempts']['count']);
+        $this->assertSame(0, $fieldActivity['Physical Visits Today']['count']);
     }
 
     public function test_enforcement_workload_uses_disjoint_active_and_completed_counts(): void

@@ -27,7 +27,7 @@ export default function DiscoverScreen({ navigation }) {
         request: () => api.get('/discoveries', { params: { per_page: 10, officer_id: user?.id } }),
         select: (response) => response.data?.data?.data || response.data?.data || [],
         cacheSelect: (records) => Array.isArray(records)
-          ? records.filter((record) => String(record?.discovered_by) === String(user.id))
+          ? records.filter((record) => String(record?.discovered_by_user_id ?? record?.discovered_by) === String(user.id))
           : [],
       })
       setRecent(result.status === 'expired' ? [] : result.data)

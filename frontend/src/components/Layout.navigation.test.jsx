@@ -66,10 +66,108 @@ describe('Team Management navigation', () => {
     expect(links.some((link) => link.textContent.includes('Team Management'))).toBe(true)
   })
 
+  it.each([
+    ['Account Manager', ['staff.view']],
+    ['Valuation Manager', ['staff.view']],
+  ])('links %s to the read-only staff roster', async (role, permissions) => {
+    await renderFor(role, permissions)
+
+    const links = [...mount.querySelectorAll('a[href="/staff/roster"]')]
+    expect(links.some((link) => link.textContent.includes('Team Leads & Officers'))).toBe(true)
+    expect(mount.querySelectorAll('a[href="/enforcement?tab=organization"]')).toHaveLength(0)
+  })
+
+  it('links an Enforcement Team Lead to the read-only staff roster', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'Enforcement Officer', full_name: 'Test Lead', must_reset_password: false, is_team_lead: true },
+      can: (...requested) => requested.some((permission) => ['tasks.view_own'].includes(permission)),
+      logout: vi.fn(),
+    })
+
+    await act(async () => root.render(
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <Routes>
+          <Route element={<Layout />}>
+            <Route path="/dashboard" element={<Outlet />} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    ))
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+
+    const links = [...mount.querySelectorAll('a[href="/staff/roster"]')]
+    expect(links.some((link) => link.textContent.includes('Team Leads & Officers'))).toBe(true)
+  })
+
   it('does not show Team Management without an organization permission', async () => {
     const links = await renderFor('Enforcement Officer', ['tasks.view_own'])
 
     expect(links).toHaveLength(0)
+  })
+})
+
+describe('Section workspace navigation', () => {
+  it.each([
+    ['Account Manager', ['discovery.view']],
+    ['Valuation Manager', ['discovery.view']],
+    ['Assistant Commissioner', ['dashboard.view_division']],
+  ])('links %s to the neutral Property Discoveries page', async (role, permissions) => {
+    await renderFor(role, permissions)
+
+    expect(mount.querySelector('a[href="/discoveries"]')?.textContent).toContain('Property Discoveries')
+  })
+
+  it('does not route Account & Records staff into the Enforcement workspace', async () => {
+    await renderFor('Account Manager', [
+      'staff.view',
+      'enforcement.view_assignments',
+      'discovery.view',
+      'tasks.view_own',
+    ])
+
+    expect(mount.querySelectorAll('a[href^="/enforcement"]')).toHaveLength(0)
+  })
+
+  it('does not route Valuation staff into the Enforcement workspace', async () => {
+    await renderFor('Valuation Manager', [
+      'staff.view',
+      'enforcement.view_assignments',
+      'discovery.view',
+      'tasks.view_own',
+    ])
+
+    expect(mount.querySelectorAll('a[href^="/enforcement"]')).toHaveLength(0)
+  })
+
+  it('does not offer the operational Enforcement workspace to an M&E Officer', async () => {
+    await renderFor('M&E Officer', [
+      'tasks.view_division',
+      'enforcement.view_assignments',
+      'me.review',
+    ])
+
+    expect(mount.querySelectorAll('a[href^="/enforcement"]')).toHaveLength(0)
+  })
+})
+
+describe('Responsive sidebar layout', () => {
+  it('keeps the desktop sidebar viewport-bound and anchors logout below the scrollable menu', async () => {
+    await renderFor('Enforcement Manager', ['dashboard.view_own', 'enforcement.org.manage'])
+
+    const appShell = mount.firstElementChild
+    const sidebar = mount.querySelector('main')?.parentElement?.querySelector('aside')
+    const navigation = sidebar?.querySelector('nav[aria-label="Primary navigation"]')
+    const logout = sidebar?.querySelector('footer button')
+
+    expect(appShell.className.split(/\s+/)).toContain('h-screen')
+    expect(appShell.className.split(/\s+/)).toContain('overflow-hidden')
+    expect(sidebar.className.split(/\s+/)).toContain('lg:h-screen')
+    expect(sidebar.className.split(/\s+/)).toContain('lg:sticky')
+    expect(navigation.className.split(/\s+/)).toContain('overflow-y-auto')
+    expect(navigation.className.split(/\s+/)).toContain('flex-1')
+    expect(logout?.textContent).toBe('Log out')
+    expect(logout.closest('footer')).not.toBeNull()
+    expect(navigation.nextElementSibling).toBe(logout.closest('footer'))
   })
 })
 

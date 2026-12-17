@@ -1,6 +1,7 @@
 import { useSearchParams } from 'react-router-dom'
 import { useAuth } from '../../auth'
 import { PageTitle } from '../../ui'
+import { isEnforcementOperator, isEnforcementViewer } from '../../lib/workspaces'
 import OverviewTab from './Overview'
 import TasksTab from './TasksTab'
 import DiscoveriesTab from './DiscoveriesTab'
@@ -9,29 +10,18 @@ import RecordsTab from './RecordsTab'
 import OrganizationTab from './OrganizationTab'
 import AwaitingAssignmentTab from './AwaitingAssignmentTab'
 
-// Roles that genuinely operate the field enforcement pipeline. Valuation roles
-// must never be offered the enforcement workspace (they only hold generic
-// tasks.view_own); when they land here from their own dashboard they should see
-// just a minimal own-tasks view.
-const ENF_ROLES = [
-  'Enforcement Officer', 'Enforcement Supervisor', 'Enforcement Manager',
-  'Assistant Commissioner', 'System Administrator',
-]
-const IS_ENF = (can, user) =>
-  ENF_ROLES.includes(user?.role) ||
-  can('enforcement.bill_delivery', 'enforcement.visit', 'enforcement.payment_followup',
-    'enforcement.view_assignments', 'enforcement.record_visit', 'enforcement.issue_warning',
-    'enforcement.escalate') ||
-  can('me.reassign', 'me.revise')
-
+// Operational tabs are limited to the Enforcement operating roles. The Assistant
+// Commissioner keeps the existing chartered oversight read view (overview,
+// discoveries, records, organization review) but never the task/queue tabs.
 const TABS = [
-  { key: 'overview', label: 'Overview', icon: '📊', show: (can, user) => IS_ENF(can, user) && user?.role !== 'Enforcement Officer' && user?.role !== 'Account & Records Officer' },
-  { key: 'tasks', label: 'My Tasks', icon: '📋', show: (can) => can('tasks.view_own') },
-  { key: 'awaiting-assignment', label: 'Awaiting Assignment', icon: '📥', show: (can, user) => IS_ENF(can, user) && user?.role !== 'Assistant Commissioner' && can('enforcement.view_assignments') },
-  { key: 'discoveries', label: 'Property Discoveries', icon: '📡', show: (can, user) => IS_ENF(can, user) && can('discovery.view', 'discovery.create', 'discovery.review') },
-  { key: 'followups', label: 'Follow-ups', icon: '📞', show: (can) => can('enforcement.record_visit', 'enforcement.view_assignments', 'enforcement.bill_delivery') },
-  { key: 'records', label: 'Records', icon: '🗂️', show: (can, user) => IS_ENF(can, user) && can('tasks.view_own', 'tasks.view_section', 'tasks.view_division') },
-  { key: 'organization', label: 'Team Management', icon: '👥', show: (can) => can('enforcement.org.manage', 'enforcement.org.recommend', 'enforcement.org.review') },
+  { key: 'overview', label: 'Overview', icon: '📊', show: (can, user, operator, viewer) => (operator || viewer) && user?.role !== 'Enforcement Officer' && user?.role !== 'Account & Records Officer' },
+  { key: 'tasks', label: 'My Tasks', icon: '📋', show: (can, user, operator) => operator && can('tasks.view_own') },
+  { key: 'awaiting-assignment', label: 'Awaiting Assignment', icon: '📥', show: (can, user, operator) => operator && user?.role !== 'Assistant Commissioner' && can('enforcement.view_assignments') },
+  { key: 'discoveries', label: 'Property Discoveries', icon: '📡', show: (can, user, operator, viewer) => (operator || viewer) && can('discovery.view', 'discovery.create', 'discovery.review', 'discovery.approve') },
+  { key: 'followups', label: 'Follow-ups', icon: '📞', show: (can, user, operator) => operator && can('enforcement.record_visit', 'enforcement.view_assignments', 'enforcement.bill_delivery') },
+  { key: 'records', label: 'Records', icon: '🗂️', show: (can, user, operator, viewer) => (operator || viewer) && can('tasks.view_own', 'tasks.view_section', 'tasks.view_division') },
+  { key: 'organization', label: 'Team Management', icon: '👥', show: (can) =>
+    can('enforcement.org.manage', 'enforcement.org.recommend', 'enforcement.org.review') },
 ]
 
 export default function EnforcementHub() {
@@ -42,8 +32,10 @@ export default function EnforcementHub() {
   // the section's own Overview tab stays for supervisory roles only, so no account
   // ever has two dashboards.
   const isOfficer = user?.role === 'Enforcement Officer' || user?.role === 'Account & Records Officer'
+  const operator = isEnforcementOperator(user)
+  const viewer = isEnforcementViewer(can, user)
 
-  const tabs = TABS.filter((t) => t.show(can, user) && !(t.key === 'overview' && isOfficer))
+  const tabs = TABS.filter((t) => t.show(can, user, operator, viewer) && !(t.key === 'overview' && isOfficer))
   const requested = params.get('tab')
   const active = tabs.some((t) => t.key === requested) ? requested : (tabs[0]?.key || null)
 

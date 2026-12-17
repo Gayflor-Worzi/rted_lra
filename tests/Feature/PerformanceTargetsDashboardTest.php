@@ -362,7 +362,7 @@ class PerformanceTargetsDashboardTest extends TestCase
         $this->assertEquals(0.0, $perf['targets'][0]['completion_rate']);
     }
 
-    public function test_overall_summary_matches_the_reported_two_target_example(): void
+    public function test_overall_summary_keeps_different_metrics_in_independent_groups(): void
     {
         $officer = $this->officer();
 
@@ -384,9 +384,19 @@ class PerformanceTargetsDashboardTest extends TestCase
 
         $this->assertTrue($overall['has_targets']);
         $this->assertSame(2, $overall['targets_count']);
-        $this->assertEquals(1.0, $overall['achieved_value']);
-        $this->assertEquals(25.0, $overall['target_value']);
-        $this->assertEquals(4.0, $overall['completion_rate']);
+        $this->assertNull($overall['achieved_value']);
+        $this->assertNull($overall['target_value']);
+        $this->assertNull($overall['completion_rate']);
+        $groups = collect($overall['metric_groups'])->keyBy('metric');
+        $this->assertCount(2, $groups);
+        $this->assertSame('Valuations', $groups['valuations']['metric_label']);
+        $this->assertEquals(20.0, $groups['valuations']['target_value']);
+        $this->assertEquals(1.0, $groups['valuations']['achieved_value']);
+        $this->assertEquals(5.0, $groups['valuations']['achievement_percent']);
+        $this->assertSame('verified', $groups['valuations']['verification_status']);
+        $this->assertEquals(5.0, $groups['reassessments']['target_value']);
+        $this->assertEquals(0.0, $groups['reassessments']['achieved_value']);
+        $this->assertEquals(0.0, $groups['reassessments']['achievement_percent']);
 
         // The individual percentages are untouched: 5% and 0%, not 4%.
         $byMetric = $this->byMetric($perf['targets']);
@@ -394,12 +404,12 @@ class PerformanceTargetsDashboardTest extends TestCase
         $this->assertEquals(0.0, $byMetric['reassessments']['completion_rate']);
     }
 
-    public function test_overall_summary_is_a_weighted_aggregate_not_an_average_of_percentages(): void
+    public function test_overall_summary_does_not_combine_different_metrics(): void
     {
         $officer = $this->officer();
 
-        // A big untouched target and a small fully met target from another
-        // section/frequency: 10 / 110 = 9.1%, NOT the 50% arithmetic average.
+        // A big untouched valuation target and a fully met visit target must
+        // remain separate instead of producing a cross-metric ratio.
         $this->target($officer, [
             'metric' => 'valuations',
             'section' => 'Valuation Section',
@@ -418,10 +428,16 @@ class PerformanceTargetsDashboardTest extends TestCase
         $overall = $perf['overall'];
 
         $this->assertSame(2, $overall['targets_count']);
-        $this->assertEquals(10.0, $overall['achieved_value']);
-        $this->assertEquals(110.0, $overall['target_value']);
-        $this->assertEquals(9.1, $overall['completion_rate']);
-        $this->assertNotEquals(50.0, $overall['completion_rate']);
+        $this->assertNull($overall['achieved_value']);
+        $this->assertNull($overall['target_value']);
+        $this->assertNull($overall['completion_rate']);
+        $groups = collect($overall['metric_groups'])->keyBy('metric');
+        $this->assertCount(2, $groups);
+        $this->assertEquals(100.0, $groups['valuations']['target_value']);
+        $this->assertEquals(0.0, $groups['valuations']['achieved_value']);
+        $this->assertEquals(10.0, $groups['visits']['target_value']);
+        $this->assertEquals(10.0, $groups['visits']['achieved_value']);
+        $this->assertEquals(100.0, $groups['visits']['achievement_percent']);
 
         $byMetric = $this->byMetric($perf['targets']);
         $this->assertEquals(0.0, $byMetric['valuations']['completion_rate']);
@@ -439,13 +455,98 @@ class PerformanceTargetsDashboardTest extends TestCase
 
         $this->assertTrue($overall['has_targets']);
         $this->assertSame(2, $overall['targets_count']);
-        $this->assertEquals(0.0, $overall['target_value']);
-        $this->assertEquals(0.0, $overall['achieved_value']);
+        $this->assertNull($overall['target_value']);
+        $this->assertNull($overall['achieved_value']);
+        $groups = collect($overall['metric_groups']);
+        $this->assertCount(2, $groups);
+        $this->assertSame([null, null], $groups->pluck('achievement_percent')->all());
 
         // No ratio exists: clients render N/A instead of 0% or a division error.
 
         $this->assertNull($overall['completion_rate']);
         $this->assertCount(2, $perf['targets']);
+    }
+
+    public function test_overall_summary_aggregates_matching_metric_and_unit_targets(): void
+    {
+        $officer = $this->officer();
+        $this->target($officer, [
+            'metric' => 'valuations',
+            'target_value' => 10,
+            'start_date' => today()->toDateString(),
+            'end_date' => today()->toDateString(),
+        ]);
+        $this->target($officer, [
+            'metric' => 'valuations',
+            'target_value' => 20,
+            'start_date' => today()->addDay()->toDateString(),
+            'end_date' => today()->addDay()->toDateString(),
+        ]);
+        $this->addValuations($officer, 1);
+
+        $overall = $this->performance($officer)['overall'];
+
+        $this->assertSame(2, $overall['targets_count']);
+        $this->assertSame(2, $overall['supported_targets_count']);
+        $this->assertSame(1, count($overall['metric_groups']));
+        $this->assertSame(2, $overall['metric_groups'][0]['targets_count']);
+        $this->assertEquals(30.0, $overall['metric_groups'][0]['target_value']);
+        $this->assertEquals(1.0, $overall['metric_groups'][0]['achieved_value']);
+        $this->assertEquals(3.3, $overall['metric_groups'][0]['achievement_percent']);
+        $this->assertEquals(30.0, $overall['target_value']);
+        $this->assertEquals(1.0, $overall['achieved_value']);
+    }
+
+    public function test_overall_summary_keeps_incompatible_units_in_separate_groups(): void
+    {
+        $officer = $this->officer();
+        $this->target($officer, [
+            'metric' => 'valuations',
+            'target_value' => 5,
+            'measurement_unit' => 'Properties',
+        ]);
+        $this->target($officer, [
+            'metric' => 'valuations',
+            'target_value' => 10,
+            'measurement_unit' => 'Assessments',
+        ]);
+        $this->addValuations($officer, 2);
+
+        $overall = $this->performance($officer)['overall'];
+
+        $this->assertNull($overall['target_value']);
+        $this->assertNull($overall['achieved_value']);
+        $this->assertCount(2, $overall['metric_groups']);
+        $groups = collect($overall['metric_groups'])->keyBy('measurement_unit');
+        $this->assertEquals(5.0, $groups['Properties']['target_value']);
+        $this->assertEquals(2.0, $groups['Properties']['achieved_value']);
+        $this->assertEquals(10.0, $groups['Assessments']['target_value']);
+        $this->assertEquals(2.0, $groups['Assessments']['achieved_value']);
+    }
+
+    public function test_unsupported_target_is_visible_without_verified_zero_achievement(): void
+    {
+        $officer = $this->officer();
+        $this->target($officer, [
+            'metric' => 'reports_completed',
+            'target_value' => 4,
+            'measurement_unit' => 'Reports',
+        ]);
+
+        $performance = $this->performance($officer);
+        $target = $performance['targets'][0];
+        $overall = $performance['overall'];
+
+        $this->assertSame('unsupported', $target['calculation_status']);
+        $this->assertNull($target['achieved_value']);
+        $this->assertNull($target['completion_rate']);
+        $this->assertSame(1, $overall['unsupported_targets_count']);
+        $this->assertNull($overall['achieved_value']);
+        $this->assertNull($overall['completion_rate']);
+        $this->assertSame('unsupported', $overall['metric_groups'][0]['calculation_status']);
+        $this->assertSame('unavailable', $overall['metric_groups'][0]['verification_status']);
+        $this->assertNull($overall['metric_groups'][0]['achieved_value']);
+        $this->assertEquals(4.0, $overall['metric_groups'][0]['target_value']);
     }
 
     public function test_overall_summary_preserves_achievement_above_the_combined_target(): void
@@ -476,6 +577,7 @@ class PerformanceTargetsDashboardTest extends TestCase
         $this->assertEquals(0.0, $overall['target_value']);
         $this->assertEquals(0.0, $overall['achieved_value']);
         $this->assertNull($overall['completion_rate']);
+        $this->assertSame([], $overall['metric_groups']);
     }
 
     public function test_overall_summary_updates_with_the_targets_on_refresh(): void

@@ -4,81 +4,74 @@ import { useFocusEffect } from '@react-navigation/native'
 import api from '../api'
 import { useAuth } from '../auth'
 import { fetchOfflineRead } from '../offline'
-import { useSync } from '../sync'
-import { can, hasAny, serverMessage, isOnlineRejection } from '../rbac'
-import { useOfflineDraft } from '../useOfflineDraft'
+import { can, serverMessage, isOnlineRejection } from '../rbac'
+import { loadEvidenceFileUris } from '../offlineEvidence'
+import { evidenceKey } from '../evidenceSync.mjs'
 import { theme } from '../theme'
-import { Screen, Card, Badge, InfoRow, Btn, Empty, Field, Input, ChipRow, OfflineReadStatus } from '../components'
+import { Screen, Card, Badge, InfoRow, Btn, Field, Input, OfflineReadStatus } from '../components'
 
 const fm = (v) => (v === null || v === undefined ? '—' : 'US$ ' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))
 const fd = (v) => (v ? String(v).slice(0, 10) : '—')
-
-const blobToDataUri = (blob) =>
-  new Promise((resolve, reject) => {
-    if (blob?.data) {
-      const base64 = typeof blob.data === 'string' ? blob.data : (blob.data.base64 || blob.data)
-      if (base64) return resolve(`data:${blob.type || 'image/jpeg'};base64,${base64}`)
-    }
-    const reader = new FileReader()
-    reader.onload = () => resolve(reader.result)
-    reader.onerror = reject
-    reader.readAsDataURL(blob)
-  })
-
 const ENG = {
-  delivery_attempt: 'Delivery attempt', bill_delivered: 'Bill delivered', follow_up: 'Follow-up',
-  reminder_30_day: '30-Day Reminder', demand_72_hour: '72-Hour Demand', final_enforcement: 'Final enforcement',
-  closure: 'Closure', payment_claim: 'Payment claim', verification: 'Payment verification',
-  payment_confirmed: 'Payment confirmed', assignment: 'Assignment', note: 'Note',
+  delivery_attempt: 'Delivery attempt',
+  bill_delivered: 'Bill delivered',
+  follow_up: 'Follow-up',
+  physical_visit: 'Physical visit / follow-up',
+  telephone_engagement: 'Telephone engagement',
+  message_engagement: 'Message engagement',
+  payment_follow_up: 'Payment follow-up',
+  reminder_30_day: '30-Day Reminder',
+  demand_72_hour: '72-Hour Demand',
+  final_enforcement: 'Final enforcement',
+  closure: 'Closure',
+  payment_claim: 'Payment claim',
+  verification: 'Payment verification',
+  payment_confirmed: 'Payment confirmed',
+  assignment: 'Assignment',
+  note: 'Note',
 }
+const evidenceStatusText = (status) => ({
+  key_unavailable: 'Evidence cannot be unlocked. Reconnect and contact an authorized administrator.',
+  migration_failed: 'Older evidence migration failed. Reconnect and retry synchronization.',
+  corrupted: 'Evidence failed integrity verification. Reconnect and synchronize again.',
+  download_failed: 'Evidence download failed. Reconnect and retry synchronization.',
+  not_downloaded: 'Evidence has not been downloaded.',
+  download_pending: 'Evidence download is pending.',
+}[status] || 'Sync online to save photo')
 
 export default function TaskDetailScreen({ navigation, route }) {
-  const { user, canUseOfflineCache } = useAuth()
-  const { queueAndFlush } = useSync()
+  const { user, token, canUseOfflineCache } = useAuth()
   const { taskId, assignment } = route.params || {}
   const [detail, setDetail] = useState(null)
   const [err, setErr] = useState('')
   const [refreshing, setRefreshing] = useState(false)
-  const [busy, setBusy] = useState('')
   const [photoUris, setPhotoUris] = useState({})
   const [activePhoto, setActivePhoto] = useState(null)
-  const [showEngage, setShowEngage] = useState(false)
-  const [engType, setEngType] = useState('follow_up')
-  const [engOutcome, setEngOutcome] = useState('')
-  const [engNotes, setEngNotes] = useState('')
-  const [engBusy, setEngBusy] = useState(false)
   const [readStatus, setReadStatus] = useState(null)
   const [syncedAt, setSyncedAt] = useState(null)
-  const { ready: engagementDraftReady, error: engagementDraftError, clear: clearEngagementDraft } = useOfflineDraft(
-    `engagement:${taskId}`,
-    user?.id,
-    { engType, engOutcome, engNotes },
-    (draft) => {
-      setEngType(draft.engType ?? 'follow_up')
-      setEngOutcome(draft.engOutcome ?? '')
-      setEngNotes(draft.engNotes ?? '')
-      setShowEngage(true)
-    },
-    Boolean(engOutcome || engNotes || engType !== 'follow_up'),
-  )
-
+  const [photoStatuses, setPhotoStatuses] = useState({})
+  const [escalationRequests, setEscalationRequests] = useState([])
+  const [escalationReason, setEscalationReason] = useState('')
+  const [decisionRemarks, setDecisionRemarks] = useState('')
+  const [escalationBusy, setEscalationBusy] = useState(false)
+  const photoKey = (photo) => `${user?.id}:${evidenceKey(photo)}`
   const loadPhotoUris = useCallback(async (evidence) => {
-    if (!evidence || evidence.length === 0) return
-    const want = evidence.map((p) => p.id).filter((id) => !(id in photoUris))
-    if (want.length === 0) return
-    const next = { ...photoUris }
-    await Promise.all(want.map(async (id) => {
-      try {
-        const r = await api.get(`/evidence/photos/${id}/download`, { responseType: 'blob' })
-        next[id] = await blobToDataUri(r.data)
-      } catch { next[id] = null }
-    }))
-    setPhotoUris(next)
-  }, [photoUris])
+    if (!evidence || evidence.length === 0 || user?.id == null) return
+    try {
+      const result = await loadEvidenceFileUris(evidence, user.id, token)
+      const scopedUris = Object.fromEntries(Object.entries(result.uris).map(([key, uri]) => [`${user.id}:${key}`, uri]))
+      setPhotoStatuses(result.result.statusByKey || {})
+      setPhotoUris((current) => ({ ...current, ...scopedUris }))
+    } catch (error) {
+      console.warn('Could not load task evidence files.', error)
+    }
+  }, [token, user?.id])
 
   const evidence = detail?.evidence || []
 
-  useFocusEffect(useCallback(() => { loadPhotoUris(evidence) }, [loadPhotoUris, evidence]))
+  useFocusEffect(useCallback(() => {
+    loadPhotoUris(evidence)
+  }, [loadPhotoUris, evidence]))
 
   const load = useCallback(async () => {
     if (!taskId) { setErr('No task selected.'); return }
@@ -90,7 +83,8 @@ export default function TaskDetailScreen({ navigation, route }) {
         allowCache: canUseOfflineCache,
         request: () => api.get(`/tasks/${taskId}`),
         select: (response) => response.data?.data,
-        cacheCondition: (task) => String(task?.assigned_to_id) === String(user?.id),
+        cacheCondition: (task) => task?.workspace_authorized === true
+          || String(task?.assigned_to_id) === String(user?.id),
       })
       if (result.status === 'expired') {
         setDetail(null)
@@ -104,71 +98,85 @@ export default function TaskDetailScreen({ navigation, route }) {
     } catch (e) { setErr(serverMessage(e, 'Could not load task detail.')) }
   }, [taskId, user, canUseOfflineCache])
 
-  useFocusEffect(useCallback(() => { load() }, [load]))
-  const refresh = async () => { setRefreshing(true); await load(); setRefreshing(false) }
+  const loadEscalationRequests = useCallback(async () => {
+    if (!can(user, 'enforcement.escalate') && !can(user, 'enforcement.escalation.approve')) {
+      setEscalationRequests([])
+      return
+    }
+
+    try {
+      const response = await api.get('/enforcement/escalation-requests')
+      const requests = response.data?.data || []
+      setEscalationRequests(requests.filter((item) => String(item.task_id) === String(taskId)))
+    } catch (error) {
+      console.warn('Could not load enforcement escalation requests.', error)
+    }
+  }, [taskId, user])
+
+  useFocusEffect(useCallback(() => {
+    load()
+    loadEscalationRequests()
+  }, [load, loadEscalationRequests]))
+  const refresh = async () => {
+    setRefreshing(true)
+    await Promise.all([load(), loadEscalationRequests()])
+    setRefreshing(false)
+  }
 
   const t = detail
   const bill = t?.bill || assignment?.property_bill || null
 
-  const canLogVisit = can(user, 'tasks.complete') || can(user, 'enforcement.record_visit')
   const canClaim = can(user, 'payments.claim')
-  const canEscalate = can(user, 'tasks.escalate')
-  const canEngage = hasAny(user, ['tasks.complete', 'tasks.assign', 'tasks.escalate', 'enforcement.record_visit', 'me.view', 'payments.verify'])
+  const isEnforcementTask = t?.reference_type === 'property_bill'
+    && ['Bill Delivery', 'Payment Follow-up'].includes(t?.task_type)
+  const canLogActivity = isEnforcementTask && can(user, 'enforcement.record_visit')
+  const canEscalate = can(user, 'enforcement.escalate')
+    && isEnforcementTask
+    && t?.next_action?.verb === 'Request escalation review'
+  const canReviewEscalation = can(user, 'enforcement.escalation.approve')
+  const escalate = async () => {
+    const reason = escalationReason.trim()
+    if (!taskId || !reason) {
+      return Alert.alert('Reason required', 'Enter a reason before submitting an escalation request.')
+    }
 
-  const submitEngagement = async () => {
-    if (!engagementDraftReady) return Alert.alert('Please wait', 'The encrypted engagement draft is still loading.')
-    setEngBusy(true)
+    setEscalationBusy(true)
     try {
-      const result = await queueAndFlush('engagement', {
-        task_id: taskId,
-        engagement_type: engType,
-        outcome: engOutcome.trim() || undefined,
-        notes: engNotes.trim() || undefined,
-        occurred_at: new Date().toISOString(),
-      })
-      if (result.status !== 'failed') {
-        await clearEngagementDraft()
-        setShowEngage(false); setEngType('follow_up'); setEngOutcome(''); setEngNotes('')
-      }
+      await api.post(`/tasks/${taskId}/escalation-requests`, { reason })
+      setEscalationReason('')
+      await loadEscalationRequests()
+      Alert.alert('Request submitted', 'The escalation request is pending Enforcement Manager review.')
+    } catch (error) {
       Alert.alert(
-        result.status === 'failed' ? 'Engagement needs correction' : result.status === 'synced' ? 'Engagement recorded' : 'Engagement saved offline',
-        result.status === 'failed'
-          ? `${result.lastError || 'The server rejected this engagement.'} The encrypted form draft remains available for correction.`
-          : result.status === 'synced'
-            ? `${ENG[engType] || engType} recorded against this task.`
-            : `${ENG[engType] || engType} is pending synchronization and has not yet been accepted by the server.`,
+        isOnlineRejection(error) ? 'Request not submitted' : 'Request not confirmed',
+        isOnlineRejection(error)
+          ? serverMessage(error, 'The server rejected the escalation request.')
+          : 'Escalation requests require an online server decision. No offline request was queued; reconnect and check the task status before retrying.',
       )
-      load()
-    } catch (e) {
-      Alert.alert('Not saved', e?.message || serverMessage(e, 'Could not securely queue the engagement.'))
-    } finally { setEngBusy(false) }
+    } finally {
+      setEscalationBusy(false)
+    }
   }
 
-  const escalate = async () => {
-    if (!taskId) return
-    Alert.alert('Escalate assignment', 'Return this case to the supervisor queue?', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Escalate', style: 'destructive', onPress: async () => {
-        setBusy('escalate')
-        const payload = {
-          assignment_id: taskId,
-          action: 'escalate',
-          visit_date: new Date().toISOString().slice(0, 10),
-          notes: 'Escalated from the field app.',
-        }
-        try {
-          await api.post(`/enforcement-assignments/${taskId}/action`, payload)
-          Alert.alert('Escalated', 'Assignment returned for review.')
-          load()
-        } catch (e) {
-          if (isOnlineRejection(e)) {
-            Alert.alert('Escalation failed', serverMessage(e, 'Could not escalate.'))
-          } else {
-            Alert.alert('Escalation not confirmed', 'Escalations require an online server decision. No offline escalation was queued; reconnect and check the task status before retrying.')
-          }
-        } finally { setBusy('') }
-      } },
-    ])
+  const decideEscalation = async (request, decision) => {
+    const remarks = decisionRemarks.trim()
+    if (decision === 'reject' && !remarks) {
+      return Alert.alert('Reason required', 'Enter decision remarks before rejecting this request.')
+    }
+
+    setEscalationBusy(true)
+    try {
+      await api.post(`/enforcement/escalation-requests/${request.id}/${decision}`, { remarks: remarks || undefined })
+      setDecisionRemarks('')
+      await Promise.all([load(), loadEscalationRequests()])
+      Alert.alert(decision === 'approve' ? 'Request approved' : 'Request rejected', decision === 'approve'
+        ? 'The eligible escalation workflow action was completed.'
+        : 'The request was rejected and no escalation action was performed.')
+    } catch (error) {
+      Alert.alert('Decision not completed', serverMessage(error, 'The escalation request could not be decided.'))
+    } finally {
+      setEscalationBusy(false)
+    }
   }
 
   const openVisit = () => {
@@ -304,6 +312,11 @@ export default function TaskDetailScreen({ navigation, route }) {
             {e.outcome ? <Badge label={e.outcome} /> : null}
           </View>
           {e.notes ? <Text style={s.engNote}>{e.notes}</Text> : null}
+          {e.meta?.failure_reason ? <Text style={[s.engNote, { color: theme.colors.danger }]}>Delivery reason: {e.meta.failure_reason}</Text> : null}
+          {e.meta?.payment_commitment && e.meta?.promised_payment_date ? <Text style={s.engMeta}>Promised payment: {fd(e.meta.promised_payment_date)}</Text> : null}
+          {e.meta?.next_action ? <Text style={s.engMeta}>Next: {e.meta.next_action}{e.meta.next_followup_date ? ` · ${fd(e.meta.next_followup_date)}` : ''}</Text> : null}
+          {e.visit ? <Text style={s.engMeta}>{e.visit.visit_reference} · {e.visit.visit_status}{e.visit.delivery_status ? ` · ${e.visit.delivery_status}` : ''}{e.visit.recipient_name ? ` · Recipient: ${e.visit.recipient_name}` : ''}{e.visit.gps_coordinate ? ` · GPS: ${e.visit.gps_coordinate}` : ''}</Text> : null}
+          {e.visit?.evidence_photos?.length > 0 ? <Text style={s.engMeta}>Evidence: {e.visit.evidence_photos.map((photo) => photo.photo_reference).filter(Boolean).join(', ') || `${e.visit.evidence_photos.length} photo(s)`}</Text> : null}
           <Text style={s.engMeta}>{e.officer || '—'} · {e.occurred_at ? new Date(e.occurred_at).toLocaleString() : ''}</Text>
         </Card>
       ))}
@@ -357,9 +370,13 @@ export default function TaskDetailScreen({ navigation, route }) {
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 16 }}>
             {evidence.map((p) => (
               <TouchableOpacity key={p.id} style={s.thumbWrap} onPress={() => setActivePhoto(p)}>
-                {photoUris[p.id]
-                  ? <Image source={{ uri: photoUris[p.id] }} style={s.thumb} />
-                  : <View style={[s.thumb, { alignItems: 'center', justifyContent: 'center' }]}><ActivityIndicator color={theme.colors.primary} /></View>}
+                {photoUris[photoKey(p)]
+                  ? <Image source={{ uri: photoUris[photoKey(p)] }} style={s.thumb} />
+                  : <View style={[s.thumb, { alignItems: 'center', justifyContent: 'center', padding: 5 }]}>
+                      <Text style={{ color: theme.colors.textMuted, fontSize: 10, textAlign: 'center' }}>
+                        {evidenceStatusText(photoStatuses[evidenceKey(p)])}
+                      </Text>
+                    </View>}
                 <Text style={s.thumbCap} numberOfLines={1}>{p.photo_reference}</Text>
               </TouchableOpacity>
             ))}
@@ -383,9 +400,9 @@ export default function TaskDetailScreen({ navigation, route }) {
 
       {/* ACTIONS */}
       <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 16, marginTop: 4 }}>
-        {canLogVisit && (
+        {canLogActivity && (
           <TouchableOpacity style={[s.actionBtn, { backgroundColor: theme.colors.primary }]} onPress={openVisit}>
-            <Text style={s.actionText}>Record Field Visit</Text>
+            <Text style={s.actionText}>Record Enforcement Activity</Text>
           </TouchableOpacity>
         )}
         {canClaim && (
@@ -394,42 +411,47 @@ export default function TaskDetailScreen({ navigation, route }) {
           </TouchableOpacity>
         )}
       </View>
-      {canEngage && (
-        <Btn tone="navy" label="🗒 Log engagement" onPress={() => setShowEngage(!showEngage)} style={{ marginTop: 10 }} />
-      )}
-
-      {showEngage && (
+      {(canEscalate || canReviewEscalation || escalationRequests.length > 0) && (
         <Card style={{ marginTop: 10 }}>
-          <Text style={s.panelTitle}>Log an engagement</Text>
-          <Text style={s.panelSub}>Record a follow-up, reminder, demand or note without a full field visit.</Text>
-          {engagementDraftError ? <Text style={{ color: theme.colors.danger, paddingHorizontal: 16 }}>{engagementDraftError}</Text> : null}
-          {!engagementDraftReady ? <Text style={{ color: theme.colors.textMuted, paddingHorizontal: 16 }}>Restoring encrypted engagement draft…</Text> : null}
-          <View style={{ paddingHorizontal: 0, marginBottom: 10 }}>
-            <ChipRow options={Object.keys(ENG).filter((k) => ENG[k])} value={engType} onChange={setEngType} />
-          </View>
-          <Field label="Outcome (optional)">
-            <Input value={engOutcome} onChangeText={setEngOutcome} placeholder="e.g. promised_payment, no_answer, contact_made" />
-          </Field>
-          <Field label="Notes">
-            <Input value={engNotes} onChangeText={setEngNotes} multiline style={{ minHeight: 64, textAlignVertical: 'top' }} placeholder="What happened…" />
-          </Field>
-          <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Btn tone="ghost" label="Cancel" style={{ flex: 1 }} onPress={() => setShowEngage(false)} disabled={engBusy} />
-            <Btn label="Log it" style={{ flex: 1 }} onPress={submitEngagement} loading={engBusy} disabled={!engagementDraftReady} />
-          </View>
+          <Text style={s.panelTitle}>Escalation review</Text>
+          {canEscalate && !['Resolved', 'Closed', 'Paid', 'Escalated'].includes(t.status) && (
+            <>
+              <Field label="Reason for escalation">
+                <Input value={escalationReason} onChangeText={setEscalationReason} multiline style={{ minHeight: 64, textAlignVertical: 'top' }} placeholder="Explain why manager review is requested…" />
+              </Field>
+              <Btn tone="danger" label="Submit escalation request" onPress={escalate} loading={escalationBusy} disabled={!escalationReason.trim()} />
+            </>
+          )}
+          {escalationRequests.map((request) => (
+            <View key={request.id} style={{ borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10, marginTop: 10 }}>
+              <InfoRow label="Request status" value={request.status} />
+              <InfoRow label="Requested action" value={request.target_status} />
+              <InfoRow label="Reason" value={request.reason} />
+              {request.supporting_information ? <InfoRow label="Supporting information" value={request.supporting_information} /> : null}
+              {request.decider?.full_name ? <InfoRow label="Decision by" value={request.decider.full_name} /> : null}
+              {request.decision_remarks ? <InfoRow label="Decision remarks" value={request.decision_remarks} /> : null}
+              {canReviewEscalation && request.status === 'pending' && (
+                <>
+                  <Field label="Decision remarks">
+                    <Input value={decisionRemarks} onChangeText={setDecisionRemarks} multiline style={{ minHeight: 54, textAlignVertical: 'top' }} placeholder="Required to reject; optional to approve…" />
+                  </Field>
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <Btn style={{ flex: 1 }} label="Approve" onPress={() => decideEscalation(request, 'approve')} loading={escalationBusy} />
+                    <Btn style={{ flex: 1 }} tone="danger" label="Reject" onPress={() => decideEscalation(request, 'reject')} loading={escalationBusy} disabled={!decisionRemarks.trim()} />
+                  </View>
+                </>
+              )}
+            </View>
+          ))}
         </Card>
-      )}
-
-      {canEscalate && !['Resolved', 'Closed', 'Paid', 'Escalated'].includes(t.status) && (
-        <Btn tone="danger" label="⤴ Escalate to supervisor" onPress={escalate} loading={busy === 'escalate'} style={{ marginTop: 10 }} />
       )}
 
       {/* PHOTO LIGHTBOX */}
       <Modal visible={!!activePhoto} transparent animationType="fade" onRequestClose={() => setActivePhoto(null)}>
         <View style={s.lightbox}>
-          {activePhoto && photoUris[activePhoto.id]
-            ? <Image source={{ uri: photoUris[activePhoto.id] }} style={s.lightboxImg} resizeMode="contain" />
-            : <ActivityIndicator color="#fff" />}
+          {activePhoto && photoUris[photoKey(activePhoto)]
+            ? <Image source={{ uri: photoUris[photoKey(activePhoto)] }} style={s.lightboxImg} resizeMode="contain" />
+            : <Text style={{ color: '#fff' }}>This photo is not available offline. Synchronize while connected to download it.</Text>}
           {activePhoto && <Text style={s.lightboxCap}>{activePhoto.photo_reference} · {activePhoto.photo_type?.replace(/_/g, ' ')}</Text>}
           <TouchableOpacity style={s.lightboxClose} onPress={() => setActivePhoto(null)}>
             <Text style={{ color: '#fff', fontWeight: '800', fontSize: 15 }}>✕ Close</Text>

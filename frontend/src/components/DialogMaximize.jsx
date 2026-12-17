@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 /**
  * The web app's dialogs are plain React markup rather than a single shared
@@ -73,29 +74,76 @@ function dialogPanel(overlay) {
   }, null)
 }
 
+function headerActionHost(panel) {
+  const panelRect = panel.getBoundingClientRect()
+  const buttons = Array.from(panel.querySelectorAll('button')).filter((button) => {
+    if (!isRendered(button)) return false
+    const rect = button.getBoundingClientRect()
+    return rect.top <= panelRect.top + 120
+  })
+  const closeButton = buttons.find((button) => {
+    const label = `${button.getAttribute('aria-label') || ''} ${button.getAttribute('title') || ''}`.toLowerCase()
+    const text = button.textContent.trim()
+
+    return label.includes('close') || ['×', '✕', '✖', 'x'].includes(text.toLowerCase())
+  })
+  const group = closeButton?.parentElement
+  if (!group || (!group.classList.contains('flex') && window.getComputedStyle(group).display !== 'flex')) return null
+
+  return { closeButton, group }
+}
+
 export default function DialogMaximize() {
   const panelRef = useRef(null)
   const frameRef = useRef(0)
   const maximizedPanels = useRef(new WeakMap())
+  const actionHostRef = useRef(null)
   const [panel, setPanel] = useState(null)
   const [maximized, setMaximized] = useState(false)
   const [anchor, setAnchor] = useState(null)
+  const [actionHost, setActionHost] = useState(null)
 
   const scan = useCallback(() => {
     const next = dialogPanel(topOverlay())
     const prev = panelRef.current
     if (prev !== next) {
+      actionHostRef.current?.remove()
+      actionHostRef.current = null
+      setActionHost(null)
       panelRef.current = next
       setPanel(next)
       setMaximized(next ? maximizedPanels.current.get(next) === true : false)
     }
     if (next) {
-      const rect = next.getBoundingClientRect()
-      setAnchor({
-        left: Math.max(8, rect.right - 84),
-        top: Math.max(8, rect.top + 8),
-      })
+      const { closeButton, group } = headerActionHost(next) || {}
+      if (closeButton && group) {
+        let host = actionHostRef.current
+        if (!host || host.parentElement !== group) {
+          host?.remove()
+          host = document.createElement('span')
+          host.dataset.retdDialogMaximizeHost = '1'
+          host.className = 'inline-flex shrink-0 items-center'
+          group.insertBefore(host, closeButton)
+          actionHostRef.current = host
+          setActionHost(host)
+        } else if (host.nextElementSibling !== closeButton) {
+          group.insertBefore(host, closeButton)
+        }
+        setAnchor(null)
+      } else {
+        actionHostRef.current?.remove()
+        actionHostRef.current = null
+        setActionHost(null)
+        const rect = next.getBoundingClientRect()
+        setAnchor({
+          left: Math.max(8, rect.right - 84),
+          top: Math.max(8, rect.top + 8),
+        })
+      }
     } else {
+      actionHostRef.current?.remove()
+      actionHostRef.current = null
+      setActionHost(null)
       setAnchor(null)
     }
   }, [])
@@ -117,6 +165,7 @@ export default function DialogMaximize() {
       window.removeEventListener('resize', schedule)
       if (frameRef.current) window.cancelAnimationFrame(frameRef.current)
       if (panelRef.current) panelRef.current.removeAttribute(MAX_ATTR)
+      actionHostRef.current?.remove()
     }
   }, [scan])
 
@@ -139,26 +188,30 @@ export default function DialogMaximize() {
     })
   }
 
-  if (!panel || !anchor) return null
+  if (!panel || (!anchor && !actionHost)) return null
+
+  const control = (
+    <button
+      type="button"
+      onClick={toggle}
+      aria-pressed={maximized}
+      aria-label={maximized ? 'Restore dialog size' : 'Maximize dialog'}
+      title={maximized ? 'Restore dialog size' : 'Maximize dialog'}
+      style={actionHost ? undefined : { position: 'fixed', left: anchor.left, top: anchor.top }}
+      className="z-[400] inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-navy-800 shadow-lg hover:bg-navy-50 focus:outline-none focus:ring-2 focus:ring-brand-500/40"
+    >
+      <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        {maximized
+          ? <path d="M7 3v4H3M13 17v-4h4M7 7 3 3m10 10 4 4" />
+          : <path d="M3 7V3h4M17 13v4h-4M3 3l5 5m9-5-5 5m5 4-5 5m-4-5-5 5" />}
+      </svg>
+    </button>
+  )
 
   return (
     <>
       <style>{MAX_CSS}</style>
-      <button
-        type="button"
-        onClick={toggle}
-        aria-pressed={maximized}
-        aria-label={maximized ? 'Restore dialog size' : 'Maximize dialog'}
-        title={maximized ? 'Restore dialog size' : 'Maximize dialog'}
-        style={{ position: 'fixed', left: anchor.left, top: anchor.top }}
-        className="z-[400] inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-navy-800 shadow-lg hover:bg-navy-50 focus:outline-none focus:ring-2 focus:ring-brand-500/40"
-      >
-        <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-          {maximized
-            ? <path d="M7 3v4H3M13 17v-4h4M7 7 3 3m10 10 4 4" />
-            : <path d="M3 7V3h4M17 13v4h-4M3 3l5 5m9-5-5 5m5 4-5 5m-4-5-5 5" />}
-        </svg>
-      </button>
+      {actionHost ? createPortal(control, actionHost) : control}
     </>
   )
 }

@@ -172,6 +172,317 @@ export function RecordVisitModal({ task, onClose, onSaved }) {
   )
 }
 
+export function RecordEnforcementActivityModal({ task, formalActions = [], onClose, onSaved }) {
+  const cameraRef = useRef(null)
+  const uploadRef = useRef(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [locating, setLocating] = useState(false)
+  const [form, setForm] = useState({
+    activity_category: 'bill_delivery',
+    taxpayer_response: '',
+    occurred_at: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16),
+    delivery_outcome: '',
+    delivery_failure_code: '',
+    failure_reason: '',
+    recipient_name: '',
+    recipient_capacity: '',
+    recipient_contact: '',
+    visit_outcome: '',
+    contact_outcome: '',
+    payment_commitment: false,
+    promised_payment_date: '',
+    next_action: '',
+    next_followup_date: '',
+    notes: '',
+    gps_coordinate: '',
+    gps_accuracy: '',
+    photo: '',
+    photo_name: '',
+  })
+  const [transactionId] = useState(() => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  const set = (key) => (event) => setForm((current) => ({ ...current, [key]: event.target.value }))
+  const formalAction = formalActions.find((action) => form.activity_category === `formal_action_execution:${action.id}`)
+  const category = formalAction ? 'formal_action_execution' : form.activity_category
+  const physical = ['bill_delivery', 'physical_visit'].includes(category) || Boolean(formalAction)
+
+  const useMyLocation = () => {
+    if (!navigator.geolocation) return setErr('Geolocation is not supported in this browser.')
+    setErr('')
+    setLocating(true)
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        setForm((current) => ({
+          ...current,
+          gps_coordinate: `${position.coords.latitude.toFixed(6)},${position.coords.longitude.toFixed(6)}`,
+          gps_accuracy: Math.round(position.coords.accuracy || 0),
+        }))
+        setLocating(false)
+      },
+      (error) => { setErr(`Location unavailable: ${error.message}`); setLocating(false) },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 },
+    )
+  }
+
+  const pickPhoto = (event) => {
+    const file = event.target.files?.[0]
+    setErr('')
+    if (!file) return
+    if (!file.type.startsWith('image/')) return setErr('Only image files are accepted as activity evidence.')
+    const reader = new FileReader()
+    reader.onload = () => setForm((current) => ({ ...current, photo: String(reader.result), photo_name: file.name }))
+    reader.onerror = () => setErr('Could not read the image file.')
+    reader.readAsDataURL(file)
+  }
+
+  const submit = async (event) => {
+    event.preventDefault()
+    if (busy) return
+    if (
+      form.taxpayer_response === 'refuse'
+      || (category === 'physical_visit' && form.visit_outcome === 'Refused Service')
+    ) {
+      if (!form.photo) {
+        setErr('A premises photograph showing the warning posted is required when service is refused.')
+        return
+      }
+    }
+    setErr('')
+    setBusy(true)
+    const occurredAt = new Date(form.occurred_at)
+    const payload = {
+      local_transaction_id: transactionId,
+      activity_category: category,
+      formal_action_request_id: formalAction?.id,
+      taxpayer_response: form.taxpayer_response || undefined,
+      occurred_at: Number.isNaN(occurredAt.getTime()) ? undefined : occurredAt.toISOString(),
+      notes: form.notes.trim() || undefined,
+      next_action: form.next_action.trim() || undefined,
+      next_followup_date: form.next_action ? form.next_followup_date : undefined,
+      gps_lat: form.gps_coordinate ? Number(form.gps_coordinate.split(',')[0]) : undefined,
+      gps_lng: form.gps_coordinate ? Number(form.gps_coordinate.split(',')[1]) : undefined,
+      gps_accuracy: form.gps_accuracy ? Number(form.gps_accuracy) : undefined,
+      gps_captured_at: form.gps_coordinate ? new Date().toISOString() : undefined,
+      proof_photo: form.photo || undefined,
+      photo_type: category === 'bill_delivery' ? 'BILL_DELIVERY' : 'PROPERTY_FULL_VIEW',
+    }
+
+    if (category === 'bill_delivery') Object.assign(payload, {
+      delivery_outcome: form.delivery_outcome,
+      delivery_failure_code: form.delivery_outcome === 'Not Delivered' ? form.delivery_failure_code : undefined,
+      failure_reason: form.delivery_outcome === 'Not Delivered' ? form.failure_reason.trim() : undefined,
+      recipient_name: form.delivery_outcome === 'Delivered' ? form.recipient_name.trim() : undefined,
+      recipient_capacity: form.recipient_capacity.trim() || undefined,
+      recipient_contact: form.recipient_contact.trim() || undefined,
+    })
+    if (category === 'physical_visit') Object.assign(payload, {
+      visit_outcome: form.visit_outcome,
+      recipient_name: form.recipient_name.trim() || undefined,
+      recipient_capacity: form.recipient_capacity.trim() || undefined,
+      recipient_contact: form.recipient_contact.trim() || undefined,
+    })
+    if (formalAction) Object.assign(payload, {
+      recipient_name: form.recipient_name.trim() || undefined,
+      recipient_capacity: form.recipient_capacity.trim() || undefined,
+      recipient_contact: form.recipient_contact.trim() || undefined,
+    })
+    if (['telephone_engagement', 'message_engagement', 'payment_follow_up'].includes(category)) {
+      payload.contact_outcome = form.contact_outcome
+    }
+    if (category === 'payment_follow_up') Object.assign(payload, {
+      payment_commitment: form.payment_commitment,
+      promised_payment_date: form.payment_commitment ? form.promised_payment_date : undefined,
+    })
+
+    try {
+      await api.post(`/tasks/${task.id}/enforcement-activities`, payload)
+      onSaved()
+    } catch (error) {
+      const validation = Object.values(error.response?.data?.errors || {}).flat().join(' ')
+      setErr(validation || errMsg(error, 'Could not record enforcement activity.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 overflow-y-auto" onClick={busy ? undefined : onClose}>
+      <div className="min-h-full grid place-items-center p-4" onClick={(event) => event.stopPropagation()}>
+        <form onSubmit={submit} className="w-full max-w-lg bg-white rounded-2xl shadow-xl">
+          <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
+            <div>
+              <h2 className="font-bold text-navy-800">Record Enforcement Activity</h2>
+              <p className="text-xs text-slate-400">{task.task_reference} · {task.bill?.document_number || task.bill_name || ''}</p>
+            </div>
+            <button type="button" onClick={onClose} disabled={busy} className="text-slate-400 hover:text-slate-600 text-2xl leading-none px-2">×</button>
+          </div>
+
+          <div className="px-6 py-4 space-y-4 max-h-[70vh] overflow-y-auto">
+            {err && <div role="alert" className="rounded-xl bg-red-50 text-red-700 border border-red-100 px-4 py-3 text-sm">{err}</div>}
+            <T label="Activity category">
+              <select className={selectCls} value={form.activity_category} onChange={(event) => setForm((current) => ({ ...current, activity_category: event.target.value, taxpayer_response: '' }))}>
+                <option value="bill_delivery">Bill Delivery</option>
+                <option value="physical_visit">Physical Visit / Follow-up</option>
+                <option value="telephone_engagement">Telephone Engagement</option>
+                <option value="message_engagement">Message Engagement</option>
+                <option value="payment_follow_up">Payment Follow-up</option>
+                <option value="follow_up">Follow-up</option>
+                <option value="note">General Note</option>
+                {formalActions.map((action) => (
+                  <option key={action.id} value={`formal_action_execution:${action.id}`}>{action.label}</option>
+                ))}
+              </select>
+            </T>
+            {formalAction && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                Linked to approved {formalAction.label} request #{formalAction.id}
+                {formalAction.decided_by ? ` · authorized by ${formalAction.decided_by}` : ''}
+                {formalAction.initiated_at ? ` · initiated ${fmtWhen(formalAction.initiated_at)}` : ''}
+              </div>
+            )}
+            <T label="Activity date and time" required>
+              <Input className="w-full" type="datetime-local" value={form.occurred_at} onChange={set('occurred_at')} required />
+            </T>
+
+            {category === 'bill_delivery' && (
+              <>
+                <T label="Delivery outcome" required>
+                  <select className={selectCls} value={form.delivery_outcome} onChange={set('delivery_outcome')} required>
+                    <option value="">Select outcome…</option>
+                    <option value="Delivered">Delivered</option>
+                    <option value="Not Delivered">Not Delivered</option>
+                  </select>
+                </T>
+                {form.delivery_outcome === 'Delivered' ? (
+                  <>
+                    <T label="Recipient name" required><Input className="w-full" value={form.recipient_name} onChange={set('recipient_name')} required /></T>
+                    <T label="Recipient capacity / relationship"><Input className="w-full" value={form.recipient_capacity} onChange={set('recipient_capacity')} placeholder="Owner, agent, employee…" /></T>
+                    <T label="Recipient contact"><Input className="w-full" value={form.recipient_contact} onChange={set('recipient_contact')} /></T>
+                  </>
+                ) : null}
+                {form.delivery_outcome === 'Not Delivered' && (
+                  <>
+                    <T label="Failure category" required>
+                      <select className={selectCls} value={form.delivery_failure_code} onChange={set('delivery_failure_code')} required>
+                        <option value="">Select reason…</option>
+                        <option value="Returned">Returned</option>
+                        <option value="Undelivered">Undelivered</option>
+                        <option value="Not Mailable">Not Mailable</option>
+                      </select>
+                    </T>
+                    <T label="Reason details" required><textarea className={`${selectCls} min-h-20`} value={form.failure_reason} onChange={set('failure_reason')} required maxLength={1000} /></T>
+                  </>
+                )}
+                <T label="Taxpayer response (if provided)">
+                  <select className={selectCls} value={form.taxpayer_response} onChange={set('taxpayer_response')}>
+                    <option value="">Not recorded</option>
+                    <option value="refuse">Refuse</option>
+                    <option value="object">Object</option>
+                    <option value="accept">Accept</option>
+                    <option value="full_payment">Full payment</option>
+                    <option value="part_payment">Part payment</option>
+                    <option value="installment_request">Request an installment arrangement</option>
+                  </select>
+                </T>
+                {form.taxpayer_response === 'refuse' && (
+                  <p className="text-xs text-amber-800">Attach a premises photograph showing the warning posted. Refusal alone does not impose a fine or initiate court action.</p>
+                )}
+              </>
+            )}
+
+            {formalAction && (
+              <>
+                <T label="Person served / contacted (optional)"><Input className="w-full" value={form.recipient_name} onChange={set('recipient_name')} /></T>
+                <T label="Recipient capacity / relationship (optional)"><Input className="w-full" value={form.recipient_capacity} onChange={set('recipient_capacity')} placeholder="Owner, agent, employee…" /></T>
+                <T label="Recipient contact (optional)"><Input className="w-full" value={form.recipient_contact} onChange={set('recipient_contact')} /></T>
+                <T label="Taxpayer response (if provided)">
+                  <select className={selectCls} value={form.taxpayer_response} onChange={set('taxpayer_response')}>
+                    <option value="">Not recorded</option>
+                    <option value="refuse">Refuse</option>
+                    <option value="object">Object</option>
+                    <option value="accept">Accept</option>
+                    <option value="full_payment">Full payment</option>
+                    <option value="part_payment">Part payment</option>
+                    <option value="installment_request">Request an installment arrangement</option>
+                  </select>
+                </T>
+                <p className="text-xs text-slate-500">This records activity against an existing authorized notice. It does not issue another notice or advance the enforcement stage.</p>
+              </>
+            )}
+            {category === 'physical_visit' && (
+              <>
+                <T label="Visit outcome" required>
+                  <select className={selectCls} value={form.visit_outcome} onChange={set('visit_outcome')} required>
+                    <option value="">Select outcome…</option>
+                    {['Visited - Payment Follow-up', 'Premises Locked', 'Business Closed', 'Subject Not Found', 'Refused Service', 'Follow-up Scheduled'].map((value) => (
+                      <option key={value} value={value}>{value}</option>
+                    ))}
+                  </select>
+                </T>
+                <T label="Recipient name (optional)"><Input className="w-full" value={form.recipient_name} onChange={set('recipient_name')} /></T>
+                <T label="Recipient capacity / relationship"><Input className="w-full" value={form.recipient_capacity} onChange={set('recipient_capacity')} /></T>
+              </>
+            )}
+
+            {['telephone_engagement', 'message_engagement', 'payment_follow_up'].includes(category) && (
+              <T label={category === 'payment_follow_up' ? 'Payment discussion outcome' : 'Contact outcome'} required>
+                <select className={selectCls} value={form.contact_outcome} onChange={set('contact_outcome')} required>
+                  <option value="">Select outcome…</option>
+                  {(category === 'payment_follow_up'
+                    ? ['contact_made', 'promised_payment', 'no_contact']
+                    : ['contact_made', 'no_answer', 'left_message', 'number_unavailable']
+                  ).map((value) => <option key={value} value={value}>{value.replace(/_/g, ' ')}</option>)}
+                </select>
+              </T>
+            )}
+            {category === 'payment_follow_up' && (
+              <>
+                <label className="flex items-center gap-2 text-sm text-slate-600">
+                  <input type="checkbox" checked={form.payment_commitment} onChange={(event) => setForm((current) => ({ ...current, payment_commitment: event.target.checked }))} />
+                  Taxpayer made a payment commitment
+                </label>
+                {form.payment_commitment && (
+                  <T label="Promised payment date" required><Input className="w-full" type="date" value={form.promised_payment_date} onChange={set('promised_payment_date')} required /></T>
+                )}
+              </>
+            )}
+
+            {physical && (
+              <>
+                <T label="GPS location (optional)">
+                  <div className="flex items-center gap-2">
+                    <Input className="w-full" value={form.gps_coordinate} onChange={set('gps_coordinate')} placeholder="Latitude, longitude" />
+                    <Btn type="button" tone="white" onClick={useMyLocation} disabled={locating}>{locating ? 'Locating…' : 'Use location'}</Btn>
+                  </div>
+                </T>
+                <T label={form.taxpayer_response === 'refuse' || form.visit_outcome === 'Refused Service' ? 'Photo evidence (required)' : 'Photo evidence (optional)'}>
+                  <input ref={cameraRef} type="file" accept="image/*" capture="environment" onChange={pickPhoto} className="hidden" />
+                  <input ref={uploadRef} type="file" accept="image/*" onChange={pickPhoto} className="hidden" />
+                  {form.photo ? (
+                    <div className="flex items-center gap-3"><img src={form.photo} alt="Activity evidence" className="h-20 w-32 object-cover rounded-lg" /><span className="text-xs text-slate-500">{form.photo_name}</span></div>
+                  ) : <div className="flex gap-2"><Btn type="button" tone="white" onClick={() => cameraRef.current?.click()}>Take photo</Btn><Btn type="button" tone="white" onClick={() => uploadRef.current?.click()}>Upload photo</Btn></div>}
+                  {form.taxpayer_response === 'refuse' || form.visit_outcome === 'Refused Service'
+                    ? <p className="mt-2 text-xs text-amber-800">Show the warning posted at the premises.</p>
+                    : null}
+                </T>
+              </>
+            )}
+
+            <T label="Next action (optional)"><Input className="w-full" value={form.next_action} onChange={set('next_action')} placeholder="Describe the planned follow-up…" /></T>
+            {form.next_action && <T label="Next follow-up date" required><Input className="w-full" type="date" value={form.next_followup_date} onChange={set('next_followup_date')} required /></T>}
+            <T label="Notes / observations"><textarea className={`${selectCls} min-h-20`} value={form.notes} onChange={set('notes')} maxLength={2000} /></T>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-slate-100 bg-slate-50/60 rounded-b-2xl">
+            <Btn type="button" tone="white" onClick={onClose} disabled={busy}>Cancel</Btn>
+            <Btn type="submit" disabled={busy}>{busy ? 'Recording…' : 'Record activity'}</Btn>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
+
 // ---------------------------------------------------------------------------
 // Submit a payment receipt (payment claim)
 // ---------------------------------------------------------------------------
@@ -458,7 +769,7 @@ export function TaskLadder({ timeline }) {
 // ---------------------------------------------------------------------------
 // Next-action button / chip (the single required action on the card)
 // ---------------------------------------------------------------------------
-export function TaskNextAction({ task, canVisit, busyId, onRecordVisit, onAdvance, onClaim }) {
+export function TaskNextAction({ task, canVisit, busyId, onRecordActivity, onAdvance, onClaim, onRequestEscalation }) {
   const { user, can } = useAuth()
   const na = task.next_action || {}
   const kind = na.kind
@@ -485,7 +796,11 @@ export function TaskNextAction({ task, canVisit, busyId, onRecordVisit, onAdvanc
     return <Link to="/payments" className="inline-flex items-center gap-2 rounded-xl bg-navy-50 text-navy-800 hover:bg-navy-100 px-4 py-2 text-sm font-semibold transition">Verify pending claim →</Link>
   }
 
-  if (kind === 'advance' && can('tasks.complete', 'tasks.escalate', 'enforcement.escalate', 'enforcement.record_visit')) {
+  if (kind === 'advance' && /request escalation review/i.test(verb) && can('enforcement.escalate')) {
+    return <button onClick={() => onRequestEscalation?.(task)} disabled={busyId === task.id} className="px-4 py-2 rounded-xl bg-amber-100 text-amber-800 hover:bg-amber-200 text-sm font-semibold transition disabled:opacity-50">Request escalation review</button>
+  }
+
+  if (kind === 'advance' && can('enforcement.workflow.advance')) {
     return (
       <button
         onClick={(e) => { e.preventDefault(); onAdvance(task) }}
@@ -498,7 +813,7 @@ export function TaskNextAction({ task, canVisit, busyId, onRecordVisit, onAdvanc
 
   if (kind === 'manual') {
     if (/deliver/i.test(verb) && canVisit) {
-      return <button onClick={() => onRecordVisit(task)} disabled={busyId === task.id} className="px-4 py-2 rounded-xl bg-brand-500 text-white hover:bg-brand-600 text-sm font-semibold transition">Record field delivery</button>
+      return <button onClick={() => onRecordActivity(task)} disabled={busyId === task.id} className="px-4 py-2 rounded-xl bg-brand-500 text-white hover:bg-brand-600 text-sm font-semibold transition">Record Enforcement Activity</button>
     }
     const assignmentRoleAllowed = task.task_type !== 'Bill Delivery'
       || ['Enforcement Manager', 'System Administrator'].includes(user?.role)
@@ -506,7 +821,7 @@ export function TaskNextAction({ task, canVisit, busyId, onRecordVisit, onAdvanc
       return <Link to={`/bills/${task.reference_id}`} className="inline-flex items-center gap-2 rounded-xl bg-navy-50 text-navy-800 hover:bg-navy-100 px-4 py-2 text-sm font-semibold transition">Assign an officer →</Link>
     }
     if (canVisit) {
-      return <button onClick={() => onRecordVisit(task)} disabled={busyId === task.id} className="px-4 py-2 rounded-xl bg-brand-50 text-brand-700 hover:bg-brand-100 text-sm font-semibold transition">Record visit</button>
+      return <button onClick={() => onRecordActivity(task)} disabled={busyId === task.id} className="px-4 py-2 rounded-xl bg-brand-50 text-brand-700 hover:bg-brand-100 text-sm font-semibold transition">Record Enforcement Activity</button>
     }
     return <span className="text-xs text-slate-500">{verb}{na.notes ? ` — ${na.notes}` : ''}</span>
   }

@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api, { unwrap, errMsg } from '../api'
 import { Badge, Btn, Spinner, billCaseTone, taskTone, fmtMoney, fmtDate, fmtTime } from '../ui'
 import { useAuth } from '../auth'
 import { engagementInfo } from '../lib/constants'
-import { TaskLadder, TaskNextAction, RecordVisitModal, EngagementModal, SubmitReceiptModal, engagementOutcomeTone, fmtWhen } from './TaskUi'
+import { TaskLadder, TaskNextAction, RecordEnforcementActivityModal, SubmitReceiptModal, engagementOutcomeTone, fmtWhen } from './TaskUi'
 import PropertyDetail from './PropertyDetail'
 
 const TABS = ['Overview', 'Engagement', 'Payments', 'Evidence', 'Status History', 'Assignment', 'Audit']
@@ -45,6 +45,7 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
   const { user, can } = useAuth()
   const [bill, setBill] = useState(null)
   const [taskDetail, setTaskDetail] = useState(null)
+  const [loading, setLoading] = useState(true)
   const [photos, setPhotos] = useState(null)
   const [audits, setAudits] = useState([])
   const [tab, setTab] = useState('Overview')
@@ -55,62 +56,103 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
   const [users, setUsers] = useState(null)
   const [assignTo, setAssignTo] = useState('')
   const [profile, setProfile] = useState(null)
+  const loadId = useRef(0)
   const canAssignBill = ['Enforcement Manager', 'System Administrator'].includes(user?.role) && can('bills.assign')
 
-  const loadRest = (b) => {
+  const loadRest = (b, requestId) => {
     api.get('/evidence/photos', { params: { bill_id: b.id, per_page: 50 } })
-      .then((r) => setPhotos(unwrap(r).data?.data || []))
-      .catch(() => setPhotos([]))
+      .then((r) => {
+        if (loadId.current === requestId) setPhotos(unwrap(r).data?.data || [])
+      })
+      .catch(() => {
+        if (loadId.current === requestId) setPhotos([])
+      })
 
     if (can('audit.view')) {
       api.get('/audit-logs', { params: { per_page: 500 } }).then((r) => {
+        if (loadId.current !== requestId) return
         const rows = unwrap(r).data?.data || []
         const tids = new Set((b.tasks || []).map((t) => t.id))
         setAudits(rows.filter((a) =>
           (a.auditable_type === 'PropertyBill' && Number(a.auditable_id) === Number(b.id)) ||
           (a.auditable_type === 'Task' && tids.has(Number(a.auditable_id)))
         ))
-      }).catch(() => setAudits([]))
+      }).catch(() => {
+        if (loadId.current === requestId) setAudits([])
+      })
     }
   }
 
-  const loadTask = (task) => {
-    if (!task?.id) { setTaskDetail(null); return }
-    api.get(`/tasks/${task.id}`)
-      .then((r2) => setTaskDetail(unwrap(r2).data))
-      .catch(() => setTaskDetail(null))
-  }
+  const load = async () => {
+    const requestId = ++loadId.current
+    setLoading(true)
+    setErr(null)
+    setBill(null)
+    setTaskDetail(null)
+    setPhotos(null)
+    setAudits([])
 
-  const load = () => {
-    api.get(`/property-bills/${billId}`).then((r) => {
-      const b = unwrap(r).data
-      setBill(b)
-      loadRest(b)
-      const t = taskId
-        ? (b.tasks || []).find((x) => x.id === taskId)
-        : (b.tasks || [])[0]
-      loadTask(t)
-    }).catch((e) => {
-      if (e.response?.status === 403 && taskId) {
-        // No account-record access (e.g. Enforcement Officer): still show the
-        // assigned task within the enforcement workspace, using the task's
-        // embedded bill snapshot instead of the account record endpoint.
-        api.get(`/tasks/${taskId}`).then((r2) => {
-          const td = unwrap(r2).data
-          const b = td.bill ? { ...td.bill, tasks: [{ id: td.id }] } : { id: billId }
-          setBill(b)
-          setTaskDetail(td)
-          loadRest(b)
-        }).catch(() => onClose?.())
-      } else if (e.response?.status === 403 || e.response?.status === 404) {
-        onClose?.()
-      } else {
-        setErr(e)
+    try {
+      let loadedBill
+      let loadedTask = null
+      try {
+        const response = await api.get(`/property-bills/${billId}`)
+        loadedBill = unwrap(response).data
+      } catch (billError) {
+        if (!taskId) throw billError
       }
-    })
+
+      if (taskId) {
+        const response = await api.get(`/tasks/${taskId}`)
+        loadedTask = unwrap(response).data
+        if (!loadedTask?.id || String(loadedTask.id) !== String(taskId)) {
+          throw new Error('The task details could not be matched to this selection. Retry loading the task.')
+        }
+        if (loadedTask.reference_type !== 'property_bill' || String(loadedTask.reference_id) !== String(billId)) {
+          throw new Error('This task is not linked to the selected property bill.')
+        }
+        if (!loadedBill) {
+          if (!loadedTask.bill || String(loadedTask.bill.id) !== String(billId)) {
+            throw new Error('The task is available, but its property-bill details were not returned. Retry loading the bill.')
+          }
+          loadedBill = {
+            ...loadedTask.bill,
+            tasks: [{ id: loadedTask.id }],
+            payments: (loadedTask.payments || []).map((payment) => ({
+              ...payment,
+              reference: payment.reference || payment.receipt_number || payment.source_reference,
+              payment_date: payment.payment_date || payment.verified_at,
+            })),
+            verifications: loadedTask.verifications || [],
+          }
+        } else if (!loadedBill.tasks?.some((task) => String(task.id) === String(loadedTask.id))) {
+          loadedBill = { ...loadedBill, tasks: [...(loadedBill.tasks || []), { id: loadedTask.id }] }
+        }
+      } else {
+        loadedTask = (loadedBill.tasks || [])[0] || null
+        if (loadedTask?.id) {
+          const response = await api.get(`/tasks/${loadedTask.id}`)
+          loadedTask = unwrap(response).data
+        }
+      }
+
+      if (!loadedBill) throw new Error('No property-bill details were returned. Retry loading the bill.')
+      if (loadId.current !== requestId) return
+
+      setBill(loadedBill)
+      setTaskDetail(loadedTask)
+      loadRest(loadedBill, requestId)
+    } catch (error) {
+      if (loadId.current === requestId) setErr(error)
+    } finally {
+      if (loadId.current === requestId) setLoading(false)
+    }
   }
 
-  useEffect(() => { load() }, [billId, taskId]) // eslint-disable-line
+  useEffect(() => {
+    load()
+    return () => { loadId.current += 1 }
+  }, [billId, taskId]) // eslint-disable-line
 
   useEffect(() => {
     if (!canAssignBill) return
@@ -131,6 +173,20 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
       load()
       onChanged?.()
     } catch (ex) { setErr({ message: errMsg(ex, 'Could not run this step.') }) }
+    setBusyId(null)
+  }
+
+  const requestEscalation = async (task) => {
+    const reason = window.prompt('Reason for requesting Enforcement Manager escalation review:')
+    if (!reason?.trim()) return
+
+    try {
+      setBusyId(task.id)
+      await api.post(`/tasks/${task.id}/escalation-requests`, { reason: reason.trim() })
+      setNotice('Escalation request submitted for Enforcement Manager review.')
+      load()
+      onChanged?.()
+    } catch (ex) { setErr({ message: errMsg(ex, 'Could not submit the escalation request.') }) }
     setBusyId(null)
   }
 
@@ -160,6 +216,39 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
           <span className="text-xs text-slate-400">· {fmtWhen(e.occurred_at)}</span>
         </div>
         {e.notes && <div className="text-xs text-slate-500 mt-0.5">{e.notes}</div>}
+        {e.meta?.failure_reason && <div className="text-xs text-red-600 mt-0.5">Delivery reason: {e.meta.failure_reason}</div>}
+        {e.meta?.payment_commitment && e.meta?.promised_payment_date && (
+          <div className="text-xs text-amber-700 mt-0.5">Promised payment: {fmtDate(e.meta.promised_payment_date)}</div>
+        )}
+        {e.formal_action_request_id && (
+          <div className="text-xs text-amber-700 mt-0.5">Execution activity linked to approved formal action #{e.formal_action_request_id}</div>
+        )}
+        {e.meta?.evidence_photo_reference && (
+          <div className="text-xs text-slate-500 mt-0.5">Evidence: {e.meta.evidence_photo_reference}</div>
+        )}
+        {e.meta?.recipient_name && (
+          <div className="text-xs text-slate-600 mt-0.5">
+            Person served/contacted: {e.meta.recipient_name}
+            {e.meta.recipient_capacity ? ` · ${e.meta.recipient_capacity}` : ''}
+            {e.meta.recipient_contact ? ` · ${e.meta.recipient_contact}` : ''}
+          </div>
+        )}
+        {e.meta?.next_action && (
+          <div className="text-xs text-slate-500 mt-0.5">Next: {e.meta.next_action}{e.meta.next_followup_date ? ` · ${fmtDate(e.meta.next_followup_date)}` : ''}</div>
+        )}
+        {e.visit && (
+          <div className="text-xs text-slate-500 mt-1">
+            {e.visit.visit_reference} · {e.visit.visit_status}
+            {e.visit.delivery_status ? ` · ${e.visit.delivery_status}` : ''}
+            {e.visit.recipient_name ? ` · Recipient: ${e.visit.recipient_name}` : ''}
+            {e.visit.gps_coordinate ? ` · GPS: ${e.visit.gps_coordinate}` : ''}
+          </div>
+        )}
+        {e.visit?.evidence_photos?.length > 0 && (
+          <div className="text-[11px] text-slate-400 mt-0.5">
+            Evidence: {e.visit.evidence_photos.map((photo) => photo.photo_reference).filter(Boolean).join(', ') || `${e.visit.evidence_photos.length} photo(s)`}
+          </div>
+        )}
         {e.officer && <div className="text-xs text-slate-400 mt-0.5">by {e.officer}</div>}
       </div>
     </div>
@@ -177,10 +266,16 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
   })
 
   if (err && !bill) {
-    if (embedded) return <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 text-sm text-red-600">{errMsg(err)}</div>
-    return <DrawerWrap onClose={onClose}><div className="p-6 text-sm text-red-600">{errMsg(err)}</div></DrawerWrap>
+    const errorContent = (
+      <div className="p-6 space-y-3">
+        <p role="alert" className="text-sm text-red-700">{errMsg(err, 'Could not load property-bill details.')}</p>
+        <Btn tone="white" onClick={load}>Retry</Btn>
+      </div>
+    )
+    if (embedded) return <div className="bg-white rounded-2xl shadow-sm border border-slate-200">{errorContent}</div>
+    return <DrawerWrap onClose={onClose}>{errorContent}</DrawerWrap>
   }
-  if (!bill) {
+  if (loading || !bill) {
     if (embedded) return <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6"><Spinner label="Loading bill…" /></div>
     return <DrawerWrap onClose={onClose}><Spinner label="Loading bill…" /></DrawerWrap>
   }
@@ -226,9 +321,9 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
             <div className="px-4 py-3 border-t border-slate-100 bg-slate-50/50">
               <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1.5">Current required action</div>
               <TaskNextAction task={task} canVisit={canVisit && !isClosed}
-                onRecordVisit={(t) => setModal({ id: t.id, task: propsFor(t) })}
+                onRecordActivity={(t) => setModal({ id: t.id, type: 'activity', task: propsFor(t) })}
                 onClaim={(t) => setModal({ id: t.id, type: 'receipt', task: propsFor(t) })}
-                onAdvance={advanceStep} busyId={busyId} />
+                onAdvance={advanceStep} onRequestEscalation={requestEscalation} busyId={busyId} />
               {task.next_action?.notes && task.next_action.kind !== 'none' && (
                 <div className="text-xs text-slate-400 mt-1.5">{task.next_action.notes}</div>
               )}
@@ -452,11 +547,8 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
 
           {taskDetail && (
             <div className="flex flex-wrap items-center gap-2">
-              {(canVisit || can('tasks.complete', 'tasks.assign', 'enforcement.record_visit', 'me.view')) && (
-                <Btn tone="white" onClick={() => setModal({ id: taskDetail.id, type: 'engagement', task: propsFor(taskDetail) })} disabled={busyId === taskDetail.id}>📝 Log engagement</Btn>
-              )}
               {canVisit && (
-                <Btn tone="white" onClick={() => setModal({ id: taskDetail.id, type: 'visit', task: propsFor(taskDetail) })} disabled={busyId === taskDetail.id}>📍 Record visit</Btn>
+                <Btn tone="white" onClick={() => setModal({ id: taskDetail.id, type: 'activity', task: propsFor(taskDetail) })} disabled={busyId === taskDetail.id}>Record Enforcement Activity</Btn>
               )}
               {can('payments.claim') && (
                 <Btn tone="white" onClick={() => setModal({ id: taskDetail.id, type: 'receipt', task: propsFor(taskDetail) })} disabled={busyId === taskDetail.id}>🧾 Submit payment claim</Btn>
@@ -529,11 +621,8 @@ export default function BillDrawer({ billId, taskId, onClose, onChanged, embedde
 
   const modals = (
     <>
-      {modal && modal.task && modal.id === taskDetail?.id && modal.type === 'visit' && (
-        <RecordVisitModal task={modal.task} onClose={() => setModal(null)} onSaved={() => { setModal(null); setNotice('Visit recorded.'); load(); onChanged?.() }} />
-      )}
-      {modal && modal.task && modal.id === taskDetail?.id && modal.type === 'engagement' && (
-        <EngagementModal task={modal.task} onClose={() => setModal(null)} onSaved={() => { setModal(null); setNotice('Engagement recorded.'); load(); onChanged?.() }} />
+      {modal && modal.task && modal.id === taskDetail?.id && modal.type === 'activity' && (
+        <RecordEnforcementActivityModal task={modal.task} formalActions={taskDetail?.available_formal_actions || []} onClose={() => setModal(null)} onSaved={() => { setModal(null); setNotice('Enforcement activity recorded.'); load(); onChanged?.() }} />
       )}
       {modal && modal.task && modal.id === taskDetail?.id && modal.type === 'receipt' && (
         <SubmitReceiptModal task={modal.task} onClose={() => setModal(null)} onSaved={() => { setModal(null); setNotice('Payment claim submitted.'); load(); onChanged?.() }} />

@@ -2,10 +2,11 @@
 
 namespace Tests\Feature\Concerns;
 
+use App\Models\EnforcementCounty;
 use App\Models\EnforcementDistrict;
+use App\Models\EnforcementTaxRegion;
 use App\Models\EnforcementTeam;
 use App\Models\EnforcementTeamMembership;
-use App\Models\EnforcementTaxRegion;
 use App\Models\Role;
 use App\Models\Section;
 use App\Models\User;
@@ -42,21 +43,23 @@ trait ApprovedEnforcementAssignments
             'code' => "TEST-REGION-{$suffix}",
             'classification' => 'Urban',
         ]);
-        $organization->approve($commissioner, $regionRecommendation);
+        $this->assertSame('approved', $regionRecommendation->status);
         $region = EnforcementTaxRegion::where('code', "TEST-REGION-{$suffix}")->firstOrFail();
 
         $supervisorAssignment = $organization->submit($manager, [
             'change_type' => 'assign_region_supervisor',
             'region_id' => $region->id,
             'supervisor_id' => $supervisor->id,
+            'reason' => 'Assign the Supervisor for this isolated test Region.',
         ]);
-        $this->assertSame('approved', $supervisorAssignment->status);
+        $this->assertSame('pending', $supervisorAssignment->status);
+        $organization->approve($commissioner, $supervisorAssignment);
 
         $districtRecommendation = $organization->submit($manager, [
             'change_type' => 'create_district',
             'name' => "Test District {$suffix}",
         ]);
-        $organization->approve($commissioner, $districtRecommendation);
+        $this->assertSame('approved', $districtRecommendation->status);
         $district = EnforcementDistrict::where('name', "Test District {$suffix}")->firstOrFail();
 
         $districtRegionRecommendation = $organization->submit($manager, [
@@ -64,8 +67,22 @@ trait ApprovedEnforcementAssignments
             'region_id' => $region->id,
             'district_ids' => [$district->id],
         ]);
-        $organization->approve($commissioner, $districtRegionRecommendation);
-        $district->refresh();
+        $this->assertSame('approved', $districtRegionRecommendation->status);
+
+        $countyRecommendation = $organization->submit($manager, [
+            'change_type' => 'create_county',
+            'region_id' => $region->id,
+            'name' => "Test County {$suffix}",
+        ]);
+        $this->assertSame('approved', $countyRecommendation->status);
+        $county = EnforcementCounty::where('name', "Test County {$suffix}")->firstOrFail();
+        $mappingRecommendation = $organization->submit($manager, [
+            'change_type' => 'map_district_to_county',
+            'district_id' => $district->id,
+            'county_id' => $county->id,
+            'reason' => 'Verify the test District County mapping.',
+        ]);
+        $this->assertSame('approved', $mappingRecommendation->status);
 
         $teamLead = $this->organizationFixtureUser(
             'Enforcement Officer',
@@ -76,14 +93,20 @@ trait ApprovedEnforcementAssignments
             'change_type' => 'create_team',
             'name' => "Test Team {$suffix}",
             'district_ids' => [$district->id],
-            'members' => [[
-                'officer_id' => $teamLead->id,
-                'primary_district_id' => $district->id,
-                'is_team_lead' => true,
-            ]],
         ]);
-        $organization->approve($commissioner, $teamRecommendation);
+        $this->assertSame('approved', $teamRecommendation->status);
         $team = EnforcementTeam::where('name', "Test Team {$suffix}")->firstOrFail();
+
+        $teamLeadAssignment = $organization->submit($manager, [
+            'change_type' => 'assign_officer',
+            'team_id' => $team->id,
+            'officer_id' => $teamLead->id,
+            'primary_district_id' => $district->id,
+            'is_team_lead' => true,
+            'reason' => 'Assign an approved Team Lead for this test Team.',
+        ]);
+        $this->assertSame('pending', $teamLeadAssignment->status);
+        $organization->approve($commissioner, $teamLeadAssignment);
 
         $membershipRecommendation = $organization->submit($manager, [
             'change_type' => 'assign_officer',

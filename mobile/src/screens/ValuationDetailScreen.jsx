@@ -1,20 +1,29 @@
-import { useState, useCallback } from 'react'
-import { View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, RefreshControl } from 'react-native'
+import { useState, useCallback, useEffect } from 'react'
+import { View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, RefreshControl, Image, Modal } from 'react-native'
 import { useFocusEffect } from '@react-navigation/native'
 import api from '../api'
 import { useAuth } from '../auth'
 import { fetchOfflineRead } from '../offline'
 import { can, serverMessage, isOnlineRejection } from '../rbac'
 import { useOfflineDraft } from '../useOfflineDraft'
+import { loadEvidenceFileUris } from '../offlineEvidence'
+import { evidenceKey } from '../evidenceSync.mjs'
 import { theme } from '../theme'
 import { isLandRow } from '../valuationRows'
 import { Screen, Card, InfoRow, Badge, Field, Input, Btn, ChipRow, Empty, OfflineReadStatus } from '../components'
 
 const fm = (v) => (v === null || v === undefined ? '—' : 'US$ ' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))
+const evidenceStatusText = (status) => ({
+  key_unavailable: 'Evidence cannot be unlocked. Reconnect and contact an authorized administrator.',
+  migration_failed: 'Older evidence migration failed. Reconnect and retry synchronization.',
+  corrupted: 'Evidence failed integrity verification. Reconnect and synchronize again.',
+  download_failed: 'Evidence download failed. Reconnect and retry synchronization.',
+  not_downloaded: 'Evidence has not been downloaded.',
+}[status] || 'Synchronize while connected')
 const fd = (v) => (v ? String(v).slice(0, 10) : '—')
 
 export default function ValuationDetailScreen({ route }) {
-  const { user, canUseOfflineCache } = useAuth()
+  const { user, token, canUseOfflineCache } = useAuth()
   const { valuationId } = route.params || {}
   const [v, setV] = useState(null)
   const [err, setErr] = useState('')
@@ -28,6 +37,10 @@ export default function ValuationDetailScreen({ route }) {
   const [input1, setInput1] = useState('')
   const [input2, setInput2] = useState('')
   const [remarks, setRemarks] = useState('')
+  const [evidenceUris, setEvidenceUris] = useState({})
+  const [evidenceStatuses, setEvidenceStatuses] = useState({})
+  const [activeEvidence, setActiveEvidence] = useState(null)
+  const evidenceFileKey = (photo) => `${user?.id}:${evidenceKey(photo)}`
   const { ready: actionDraftReady, error: actionDraftError, clear: clearActionDraft } = useOfflineDraft(
     `valuation-action:${valuationId}`,
     user?.id,
@@ -51,7 +64,8 @@ export default function ValuationDetailScreen({ route }) {
         allowCache: canUseOfflineCache,
         request: () => api.get(`/valuations/${valuationId}`),
         select: (response) => response.data?.data,
-        cacheCondition: (record) => String(record?.valuation_officer_id) === String(user?.id),
+        cacheCondition: (record) => record?.workspace_authorized === true
+          || String(record?.valuation_officer_id) === String(user?.id),
       })
       if (result.status === 'expired') {
         setV(null)
@@ -67,6 +81,20 @@ export default function ValuationDetailScreen({ route }) {
 
   useFocusEffect(useCallback(() => { load() }, [load]))
   const refresh = async () => { setRefreshing(true); await load(); setRefreshing(false) }
+
+  useEffect(() => {
+    const evidence = v?.evidence_photos || []
+    if (!evidence.length || user?.id == null) return
+    loadEvidenceFileUris(evidence, user.id, token)
+      .then(({ uris, result }) => {
+        const scopedUris = Object.fromEntries(Object.entries(uris).map(([key, uri]) => [`${user.id}:${key}`, uri]))
+        setEvidenceStatuses(Object.fromEntries(
+          Object.entries(result.statusByKey || {}).map(([key, status]) => [`${user.id}:${key}`, status])
+        ))
+        setEvidenceUris((current) => ({ ...current, ...scopedUris }))
+      })
+      .catch((error) => console.warn('Could not load offline valuation evidence.', error))
+  }, [token, user?.id, v?.evidence_photos])
 
   const runAction = async (endpoint, payload) => {
     if (!actionDraftReady) return Alert.alert('Please wait', 'The encrypted action draft is still loading.')
@@ -230,6 +258,26 @@ export default function ValuationDetailScreen({ route }) {
         </>
       )}
 
+      {v.evidence_photos?.length > 0 ? (
+        <>
+          <Text style={s.sectionLabel}>PHOTO EVIDENCE</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 16 }}>
+            {v.evidence_photos.map((photo) => (
+              <TouchableOpacity key={photo.id} onPress={() => setActiveEvidence(photo)}>
+                {evidenceUris[evidenceFileKey(photo)]
+                  ? <Image source={{ uri: evidenceUris[evidenceFileKey(photo)] }} style={{ width: 88, height: 88, borderRadius: 10 }} />
+                  : <View style={{ width: 88, height: 88, borderRadius: 10, backgroundColor: theme.colors.bg, alignItems: 'center', justifyContent: 'center', padding: 6 }}>
+                      <Text style={{ color: theme.colors.textMuted, fontSize: 10, textAlign: 'center' }}>{evidenceStatusText(evidenceStatuses[evidenceFileKey(photo)])}</Text>
+                    </View>}
+                <Text style={{ width: 88, color: theme.colors.textMuted, fontSize: 10, marginTop: 4 }} numberOfLines={1}>
+                  {photo.photo_reference || photo.photo_type || 'Evidence'}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </>
+      ) : null}
+
       {v.remarks && (
         <>
           <Text style={s.sectionLabel}>REMARKS</Text>
@@ -299,6 +347,16 @@ export default function ValuationDetailScreen({ route }) {
           </View>
         </Card>
       )}
+      <Modal visible={!!activeEvidence} transparent animationType="fade" onRequestClose={() => setActiveEvidence(null)}>
+        <View style={s.lightbox}>
+          {activeEvidence && evidenceUris[evidenceFileKey(activeEvidence)]
+            ? <Image source={{ uri: evidenceUris[evidenceFileKey(activeEvidence)] }} style={s.lightboxImg} resizeMode="contain" />
+            : <Text style={{ color: '#fff' }}>{evidenceStatusText(evidenceStatuses[evidenceFileKey(activeEvidence)])}</Text>}
+          <TouchableOpacity style={s.lightboxClose} onPress={() => setActiveEvidence(null)}>
+            <Text style={{ color: '#fff', fontWeight: '800', fontSize: 15 }}>Close</Text>
+          </TouchableOpacity>
+        </View>
+      </Modal>
 
       {readStatus !== 'expired' && panel === 'reassign' && (
         <Card style={{ marginTop: 14 }}>
@@ -424,6 +482,9 @@ export default function ValuationDetailScreen({ route }) {
 }
 
 const s = StyleSheet.create({
+  lightbox: { flex: 1, backgroundColor: 'rgba(0,0,0,0.94)', justifyContent: 'center', alignItems: 'center', padding: 20 },
+  lightboxImg: { width: '100%', height: '78%' },
+  lightboxClose: { marginTop: 16, paddingHorizontal: 20, paddingVertical: 10 },
   ref: { fontSize: 16, fontWeight: '800', color: theme.colors.navy, flexShrink: 1 },
   sectionLabel: { fontSize: 13, fontWeight: '800', color: theme.colors.navy, letterSpacing: 0.8, marginLeft: 16, marginTop: 20, marginBottom: 10 },
   rowSep: { borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 10, marginTop: 10 },

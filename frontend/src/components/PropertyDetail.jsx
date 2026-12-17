@@ -194,7 +194,7 @@ else if (registered.propertyId) params.set('property_id', String(registered.prop
 {
         /* Header */
       }
-        <div className="px-6 py-4 border-b border-slate-100 flex items-start justify-between gap-3 sticky top-0 bg-white z-10">
+        <div className="px-6 py-4 border-b border-slate-100 flex flex-wrap items-start justify-between gap-3 sticky top-0 bg-white z-10">
 
 <div className="min-w-0">
 
@@ -252,7 +252,7 @@ Registry Document # <span className="font-mono font-semibold text-slate-700">
 {isRegistered ? 'Registered with the source system — authoritative identifiers available.' : 'Not yet registered with the source system — no property ID, registry document number or tax bill exists yet.'}
               </div>}
           </div>
-<div className="flex items-center gap-2 shrink-0">
+<div className="flex max-w-full flex-wrap items-center justify-end gap-2">
 
 {v && <Btn tone="blue" className="!px-2.5 !py-1 !text-xs" onClick={goValuation}>
 Open valuation →</Btn>}
@@ -263,7 +263,7 @@ Open valuation →</Btn>}
             {/* The official sheet belongs to whichever record is on screen. A
                 discovery and a valuation are different documents, so the control
                 follows the record rather than offering both. */}
-            {v && <PropertyRecordExport recordType="valuation" recordId={v.id} label="property-valuation-record" />}
+            {v && <PropertyRecordExport recordType="valuation" recordId={v.id} label="property-valuation-assessment" pdfLabel="Assessment PDF" printLabel="Print Assessment" />}
             {!v && d && <PropertyRecordExport recordType="discovery" recordId={d.id} label="property-discovery-record" />}
             <button onClick={onClose} className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 font-bold">
 ✕</button>          </div>        </div>
@@ -1327,10 +1327,8 @@ const ACTIONS_CONFIG = [
  * Staff who may be assigned the given task type.
  *
  * The action panels load this themselves rather than trusting a parent to have
- * fetched it. The lookup is open to any signed-in staff member and is filtered
- * by the same eligibility rule the mutation endpoint enforces, so a person who
- * cannot be assigned is never offered. A failed call resolves to an empty list
- * with `failed` set, so the caller can fall back and can say so.
+ * fetched it. The server applies the same eligibility rule as the mutation
+ * endpoint and restricts the roster by the caller's permissions and scope.
  */
 function useAssignableOfficers(taskType) {
   const [rows, setRows] = useState([])

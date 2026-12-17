@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\PropertyDiscovery;
 use App\Models\User;
 use App\Models\Valuation;
+use Illuminate\Database\Eloquent\Builder;
 
 /**
  * Single authority on "may this user see this property record".
@@ -35,28 +36,45 @@ class PropertyRecordAccess
      */
     public function canViewDiscovery(PropertyDiscovery $discovery, User $user): bool
     {
-        if (in_array($user->scopeLevel(), ['section', 'division', 'system'], true)) {
-            return true;
+        $query = PropertyDiscovery::query()->whereKey($discovery->getKey());
+        $this->scopeDiscoveries($query, $user);
+
+        return $query->exists();
+    }
+
+    /**
+     * Apply the same current organizational visibility used by detail/export
+     * checks to list, report, and synchronization queries.
+     */
+    public function scopeDiscoveries(Builder $query, User $user): void
+    {
+        $scope = $user->scopeLevel();
+
+        if (in_array($scope, ['system', 'division'], true)) {
+            return;
         }
 
-        if ($user->hasAnyPermission(['discovery.review', 'discovery.aarm_review', 'discovery.route_to_valuation'])) {
-            return true;
+        $staff = User::query();
+        if ($scope === 'section') {
+            $staff->where('section_id', $user->section_id);
+        } elseif (in_array($scope, [User::SCOPE_TEAM, User::SCOPE_TEAM_VIEW], true)) {
+            if ($user->role?->name === 'Enforcement Supervisor'
+                || app(EnforcementTaskScopeService::class)->isTeamLead($user)) {
+                $staff->whereIn('id', app(EnforcementTaskScopeService::class)->memberIdsFor($user));
+            } else {
+                $staff->where(fn (Builder $team) => $team
+                    ->whereKey($user->id)->orWhere('supervisor_id', $user->id));
+            }
+        } else {
+            $staff->whereKey($user->id);
         }
 
-        if ($discovery->discovered_by === $user->id || $discovery->current_owner_id === $user->id) {
-            return true;
-        }
-
-        if (in_array($user->scopeLevel(), [User::SCOPE_TEAM, User::SCOPE_TEAM_VIEW], true) && $discovery->discovered_by) {
-            return User::where('id', $discovery->discovered_by)->where('supervisor_id', $user->id)->exists();
-        }
-
-        if ($discovery->valuation_id && Valuation::where('id', $discovery->valuation_id)
-            ->where('valuation_officer_id', $user->id)->exists()) {
-            return true;
-        }
-
-        return false;
+        $query->where(function (Builder $visible) use ($staff, $scope) {
+            $visible->whereIn('discovered_by', (clone $staff)->select('id'))
+                ->orWhereIn('current_owner_id', (clone $staff)->select('id'))
+                ->orWhereHas('valuation', fn (Builder $valuation) => $valuation
+                    ->whereIn('valuation_officer_id', (clone $staff)->select('id')));
+        });
     }
 
     /**
@@ -92,8 +110,12 @@ class PropertyRecordAccess
         }
 
         if (in_array($scope, [User::SCOPE_TEAM, User::SCOPE_TEAM_VIEW], true)) {
-            return $valuation->valuation_officer_id === $user->id
-                || in_array($valuation->valuation_officer_id, User::where('supervisor_id', $user->id)->pluck('id')->all());
+            $staffIds = $user->role?->name === 'Enforcement Supervisor'
+                || app(EnforcementTaskScopeService::class)->isTeamLead($user)
+                ? app(EnforcementTaskScopeService::class)->memberIdsFor($user)
+                : User::where('supervisor_id', $user->id)->pluck('id')->push($user->id)->all();
+
+            return in_array((int) $valuation->valuation_officer_id, $staffIds, true);
         }
 
         return $valuation->valuation_officer_id == $user->id;

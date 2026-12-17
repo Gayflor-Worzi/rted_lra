@@ -183,7 +183,10 @@ class DiscoveryController extends Controller
     public function show(Request $request, PropertyDiscovery $discovery)
     {
         $user = $request->user();
-        abort_unless($user->hasAnyPermission(['discovery.view', 'discovery.create', 'discovery.review']), 403, 'Missing permission.');
+        abort_unless($user->hasAnyPermission([
+            'discovery.view', 'discovery.create', 'discovery.review',
+            'discovery.aarm_review', 'discovery.property_registration',
+        ]), 403, 'Missing permission.');
         abort_unless($this->canViewDiscovery($discovery, $user), 403, 'Discovery is outside your scope.');
         $discovery->load([
             'discoverer:id,full_name',
@@ -328,6 +331,11 @@ class DiscoveryController extends Controller
         abort_unless($this->canMutateDiscovery($discovery, $user), 403, 'You can only edit discoveries you recorded.');
         abort_unless(in_array($discovery->status, [PropertyDiscovery::STATUS_DRAFT, PropertyDiscovery::STATUS_RETURNED], true), 422, 'Discovery cannot be edited in its current status.');
 
+        $syncId = $this->sync->localId($request);
+        if ($syncId && ($replay = $this->sync->findForReplay($user->id, $syncId))) {
+            return $this->sync->replayResponse($replay);
+        }
+
         $data = $request->validate($this->rules());
 
         $before = $discovery->only([
@@ -364,7 +372,12 @@ class DiscoveryController extends Controller
             'value_declaration_type', 'declared_assessed_value', 'documentary_value', 'official_assessed_value',
         ]));
 
-        return response()->json(['data' => $this->present($discovery->fresh()), 'message' => 'Discovery updated.']);
+        $responseData = $this->present($discovery->fresh());
+        if ($syncId) {
+            $this->sync->record($user->id, $syncId, 'discovery', $discovery->id, $responseData);
+        }
+
+        return response()->json(['data' => $responseData, 'message' => 'Discovery updated.']);
     }
 
     /**
@@ -1455,20 +1468,11 @@ class DiscoveryController extends Controller
     /** Owner-level mutations reserved for the recording officer, their supervisor, or management. */
     private function canMutateDiscovery(PropertyDiscovery $d, User $user): bool
     {
-        if (in_array($user->scopeLevel(), ['section', 'division', 'system'], true)
-            || $user->hasAnyPermission(['discovery.review', 'discovery.aarm_review', 'discovery.route_to_valuation'])) {
+        if (in_array($user->scopeLevel(), ['division', 'system'], true)) {
             return true;
         }
 
-        if ($d->discovered_by === $user->id || $d->current_owner_id === $user->id) {
-            return true;
-        }
-
-        if ($user->scopeLevel() === 'team' && $d->discovered_by) {
-            return User::where('id', $d->discovered_by)->where('supervisor_id', $user->id)->exists();
-        }
-
-        return false;
+        return $this->canViewDiscovery($d, $user);
     }
 
     /**
@@ -1498,18 +1502,7 @@ class DiscoveryController extends Controller
             return;
         }
 
-        if ($user->scopeLevel() === 'team') {
-            $query->where(function (Builder $b) use ($user) {
-                $b->where('discovered_by', $user->id)
-                    ->orWhere('current_owner_id', $user->id)
-                    ->orWhereIn('discovered_by', function ($q) use ($user) {
-                        $q->select('id')->from('users')
-                            ->where('supervisor_id', $user->id)
-                            ->where('is_active', true);
-                    });
-            });
-        }
-        // section / division / system see everything in scope.
+        app(PropertyRecordAccess::class)->scopeDiscoveries($query, $user);
     }
 
     /**

@@ -5,6 +5,7 @@ import ErrorBoundary from './components/ErrorBoundary'
 import DialogMaximize from './components/DialogMaximize'
 import IdleGuard from './components/IdleGuard'
 import Layout from './components/Layout'
+import { canEnterEnforcementWorkspace, canViewStaffRoster, tasksWorkspacePath } from './lib/workspaces'
 
 // Route-level code-split: each page ships in its own chunk so field staff only
 // download the screens they open (single bundle was ~640 kB; gzip 167 kB).
@@ -12,6 +13,7 @@ const Login = lazy(() => import('./pages/Login'))
 const ForceReset = lazy(() => import('./pages/ForceReset'))
 const Dashboard = lazy(() => import('./pages/Dashboard'))
 const Drill = lazy(() => import('./pages/Drill'))
+const TaskDetail = lazy(() => import('./pages/TaskDetail'))
 const Bills = lazy(() => import('./pages/Bills'))
 const BillDetail = lazy(() => import('./pages/BillDetail'))
 const Valuations = lazy(() => import('./pages/Valuations'))
@@ -28,6 +30,9 @@ const MonitoringHub = lazy(() => import('./pages/monitoring/MonitoringHub'))
 const AccountMyTasks = lazy(() => import('./pages/AccountMyTasks'))
 const Amendments = lazy(() => import('./pages/Amendments'))
 const SectionWorkspaceTasks = lazy(() => import('./pages/SectionWorkspaceTasks'))
+const Discoveries = lazy(() => import('./pages/Discoveries'))
+const StaffRoster = lazy(() => import('./pages/StaffRoster'))
+const Performance = lazy(() => import('./pages/Performance'))
 
 function PageFallback() {
   return <div className="min-h-screen grid place-items-center text-slate-400">Loading…</div>
@@ -77,7 +82,33 @@ function Guard({ perms, children }) {
   return children
 }
 
-const DRILL_PERMS = { bills: ['bills.view'], valuations: ['valuation.view_history', 'valuation.review', 'valuation.approve'], tasks: ['tasks.view_own'], flags: ['dashboard.view_own', 'dashboard.view_section', 'dashboard.view_division'] }
+// The Enforcement workspace is limited to the Enforcement operating roles (plus
+// System Administrator). The Assistant Commissioner keeps only the existing
+// chartered read-only oversight view. Section workspaces are never reached via
+// generic task permissions.
+function EnforcementGuard({ children }) {
+  const { user, can } = useAuth()
+  if (!canEnterEnforcementWorkspace(can, user)) return <AccessRestricted />
+  return children
+}
+
+// Read-only Team Leads & Officers roster: Assistant Commissioner (division),
+// Account/Valuation/Enforcement managers, Enforcement Supervisor, Enforcement
+// Team Lead and System Administrator. The backend scopes the returned rows.
+function StaffRosterGuard({ children }) {
+  const { user } = useAuth()
+  if (!canViewStaffRoster(user)) return <AccessRestricted />
+  return children
+}
+
+function TasksRedirect() {
+  const { user } = useAuth()
+  return <Navigate to={tasksWorkspacePath(user)} replace />
+}
+
+const DISCOVERY_PERMS = ['discovery.view', 'discovery.create', 'discovery.review', 'discovery.approve', 'discovery.aarm_review', 'discovery.property_registration']
+
+const DRILL_PERMS = { bills: ['bills.view'], valuations: ['valuation.view_history', 'valuation.review', 'valuation.approve'], tasks: ['tasks.view_own', 'tasks.view_section', 'tasks.view_division'], flags: ['dashboard.view_own', 'dashboard.view_section', 'dashboard.view_division'] }
 
 function DrillGuard() {
   const { table } = useParams()
@@ -107,19 +138,22 @@ export default function App() {
           <Route path="/force-reset" element={<ForceReset />} />
           <Route path="/dashboard" element={<Guard perms={['dashboard.view_own']}><Dashboard /></Guard>} />
           <Route path="/drill/:table" element={<DrillGuard />} />
+          <Route path="/tasks/:id" element={<Guard perms={['tasks.view_own', 'tasks.view_section', 'tasks.view_division']}><TaskDetail /></Guard>} />
           <Route path="/bills" element={<Guard perms={['bills.view', 'bills.create', 'bills.edit']}><Bills /></Guard>} />
           <Route path="/bills/:id" element={<Guard perms={['bills.view', 'bills.create', 'bills.edit']}><BillDetail /></Guard>} />
           <Route path="/amendments" element={<Guard perms={['bills.view', 'bills.history', 'bills.amend_document', 'bills.amend_penalty_interest']}><Amendments /></Guard>} />
-          <Route path="/tasks" element={<Navigate to="/enforcement?tab=tasks" replace />} />
+          <Route path="/tasks" element={<TasksRedirect />} />
           <Route path="/valuations" element={<Guard perms={['valuation.create', 'valuation.review', 'valuation.approve', 'valuation.submit', 'valuation.view_history']}><Valuations /></Guard>} />
-          <Route path="/discoveries" element={<Navigate to="/enforcement?tab=discoveries" replace />} />
-          <Route path="/targets" element={<Guard perms={['targets.view']}><Targets /></Guard>} />
+          <Route path="/discoveries" element={<Guard perms={DISCOVERY_PERMS}><Discoveries /></Guard>} />
+          <Route path="/targets" element={<Navigate to="/performance?tab=staff" replace />} />
+          <Route path="/performance" element={<Guard perms={['performance.view', 'targets.view']}><Performance /></Guard>} />
           <Route path="/reports" element={<Reports />} />
-          <Route path="/enforcement" element={<Guard perms={['tasks.view_own', 'tasks.view_section', 'tasks.view_division']}><EnforcementHub /></Guard>} />
+          <Route path="/enforcement" element={<EnforcementGuard><EnforcementHub /></EnforcementGuard>} />
           <Route path="/account/my-tasks" element={<Guard perms={['tasks.view_own', 'discovery.create', 'discovery.property_registration', 'discovery.aarm_review', 'valuation.account_review', 'payments.verify']}><AccountMyTasks /></Guard>} />
           <Route path="/ac/tasks" element={<Guard perms={['tasks.view_own', 'tasks.view_section', 'tasks.view_division', 'valuation.approve']}><SectionWorkspaceTasks workspace="ac" /></Guard>} />
           <Route path="/valuation/tasks" element={<Guard perms={['tasks.view_own', 'tasks.view_section', 'tasks.view_division', 'valuation.review', 'valuation.view_history']}><SectionWorkspaceTasks workspace="valuation" /></Guard>} />
           <Route path="/users" element={<Guard perms={['staff.view', 'staff.create', 'staff.edit']}><Users /></Guard>} />
+          <Route path="/staff/roster" element={<StaffRosterGuard><StaffRoster /></StaffRosterGuard>} />
           <Route path="/roles" element={<Guard perms={['rbac.assign_permissions', 'rbac.create_role', 'rbac.edit_role']}><RolesAdmin /></Guard>} />
           <Route path="/audit" element={<Guard perms={['audit.view']}><AuditLogs /></Guard>} />
           <Route path="/notifications" element={<Guard perms={['notifications.view']}><Notifications /></Guard>} />

@@ -225,10 +225,8 @@ export default function AccountMyTasks() {
   const [users, setUsers] = useState([])
 
   useEffect(() => {
-    // /users is gated on staff.view, which an Account & Records Officer does
-    // not hold, so the assignment picker silently came back empty. The
-    // assignable lookup is open to any signed-in staff member and only returns
-    // people the server will actually accept for the task.
+    // The assignable lookup applies server-side permission and scope checks;
+    // users without assignment or staff-view authority receive no roster.
     Promise.all([
       api.get('/lookup/assignable', { params: { task_type: 'Account & Record Processing' } }),
       api.get('/lookup/assignable', { params: { task_type: 'Enforcement Visit' } }),

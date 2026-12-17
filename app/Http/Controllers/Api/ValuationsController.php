@@ -175,7 +175,10 @@ class ValuationsController extends Controller
                 'declared_value' => $data['declared_value'] ?? null,
                 'reassessed_value' => $data['reassessed_value'] ?? null,
                 'annual_tax' => $data['annual_tax'] ?? null,
-                'applicable_tax_rate' => $data['applicable_tax_rate'] ?? null,
+                'applicable_tax_rate' => $this->residentialTaxRate(
+                    $data['property_classification'] ?? $bill?->property_classification,
+                    $data['applicable_tax_rate'] ?? null
+                ),
                 'other_amounts' => $data['other_amounts'] ?? null,
                 'gps_coordinate' => $data['gps_coordinate'] ?? null,
                 'gps_accuracy' => $data['gps_accuracy'] ?? null,
@@ -267,6 +270,13 @@ class ValuationsController extends Controller
             'descriptions.*.depreciation_pct' => 'nullable|numeric|min:0|max:100',
         ]);
 
+        $classification = $data['property_classification'] ?? $valuation->property_classification;
+        if (array_key_exists('applicable_tax_rate', $data) || $this->isResidential($classification)) {
+            $data['applicable_tax_rate'] = $this->residentialTaxRate(
+                $classification,
+                $data['applicable_tax_rate'] ?? $valuation->applicable_tax_rate
+            );
+        }
         $valuation->update($data);
 
         if ($request->has('descriptions')) {
@@ -378,7 +388,11 @@ class ValuationsController extends Controller
             ?? $valuation->reassessed_value
             ?? $valuation->assessed_value;
 
-        $rate = $data['applicable_tax_rate'] ?? $valuation->applicable_tax_rate;
+        $classification = $data['property_classification'] ?? $valuation->property_classification;
+        $rate = $this->residentialTaxRate(
+            $classification,
+            $data['applicable_tax_rate'] ?? $valuation->applicable_tax_rate
+        );
         $annualTax = $data['annual_tax'] ?? null;
 
         // A figure is what makes a valuation assessable. An annual tax alone is enough
@@ -390,7 +404,9 @@ class ValuationsController extends Controller
         // Derived rather than demanded, exactly as rollupTotals() does it: the officer
         // enters a value and a rate, not a tax figure they then have to keep in step
         // with it. An explicitly supplied annual tax still wins.
-        if (empty($annualTax) && $rate > 0 && $assessed > 0) {
+        if ($this->isResidential($classification) && $rate > 0 && $assessed > 0) {
+            $annualTax = round($assessed * ($rate / 100), 2);
+        } elseif (empty($annualTax) && $rate > 0 && $assessed > 0) {
             $annualTax = round($assessed * ($rate / 100), 2);
         }
 
@@ -401,7 +417,7 @@ class ValuationsController extends Controller
             'assessed_value' => $assessed,
             'reassessed_value' => $data['reassessed_value'] ?? $valuation->reassessed_value ?? $assessed,
             'annual_tax' => $annualTax,
-            'applicable_tax_rate' => $data['applicable_tax_rate'] ?? $valuation->applicable_tax_rate,
+            'applicable_tax_rate' => $rate,
             'other_amounts' => $data['other_amounts'] ?? $valuation->other_amounts,
             'total_property_value' => $totalPropertyValue ?: $assessed,
             'total_tax_payable' => $totalTaxPayable,
@@ -1220,10 +1236,24 @@ class ValuationsController extends Controller
         return (float) $value;
     }
 
+    private function isResidential(?string $classification): bool
+    {
+        return strcasecmp(trim((string) $classification), 'Residential') === 0;
+    }
+
+    private function residentialTaxRate(?string $classification, mixed $rate): ?float
+    {
+        if (! $this->isResidential($classification)) {
+            return $rate === null || $rate === '' ? null : (float) $rate;
+        }
+
+        return 0.25;
+    }
+
     private function rollupTotals(Valuation $valuation): array
     {
         $totalPropertyValue = (float) $valuation->descriptions()->sum('value');
-        $rate = (float) $valuation->applicable_tax_rate;
+        $rate = (float) ($this->residentialTaxRate($valuation->property_classification, $valuation->applicable_tax_rate) ?? 0);
         $reassessed = (float) ($valuation->reassessed_value ?? $valuation->assessed_value ?? 0);
         $annualTax = $rate > 0 && $reassessed > 0 ? round($reassessed * ($rate / 100), 2) : (float) ($valuation->annual_tax ?? 0);
 
@@ -1292,7 +1322,7 @@ class ValuationsController extends Controller
         }
     }
 
-    private function present(Valuation $v): array
+    public function present(Valuation $v): array
     {
         return [
             'id' => $v->id,
@@ -1336,11 +1366,21 @@ class ValuationsController extends Controller
             'gps_cert_remarks' => $v->gps_cert_remarks,
             'photos' => $v->photos,
             'evidence_photos' => $v->relationLoaded('evidencePhotos') ? $v->evidencePhotos?->map(fn (EvidencePhoto $p) => [
+                'id' => $p->id,
+                'source_type' => 'evidence_photo',
+                'parent_record_type' => $p->valuation_id ? 'valuation' : ($p->visit_id ? 'visit' : 'bill'),
+                'parent_record_id' => $p->valuation_id ?: ($p->visit_id ?: $p->bill_id),
                 'photo_reference' => $p->photo_reference,
                 'photo_type' => $p->photo_type,
-                'file_path' => $p->file_path,
+                'mime' => $p->mime,
+                'size_bytes' => $p->size_bytes,
+                'original_name' => $p->original_name,
+                'caption' => $p->remarks,
                 'gps_coordinate' => $p->gps_coordinate,
                 'captured_at' => $p->captured_at?->toISOString(),
+                'uploaded_at' => $p->uploaded_at?->toISOString(),
+                'updated_at' => $p->updated_at?->toISOString(),
+                'download_url' => '/api/v1/evidence/photos/'.$p->id.'/download',
             ]) : null,
             'descriptions' => $v->relationLoaded('descriptions') ? $v->descriptions : null,
             'valuation_officer_id' => $v->valuation_officer_id,

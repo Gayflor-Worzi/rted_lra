@@ -95,7 +95,7 @@ export function Donut({ data, size = 190, thickness = 30, center, onClick }) {
 /* ---------- Horizontal ranked bars ---------- */
 
 /** data: [{ label, value, color?, meta? }] — sorted descending by value. */
-export function HBars({ data, format = fmtN }) {
+export function HBars({ data, format = fmtN, onClick }) {
   const items = [...(data || [])].sort((a, b) => b.value - a.value).filter((d) => d.value > 0)
   if (items.length === 0) return <p className="text-sm text-slate-400">No data in range.</p>
   const max = Math.max(...items.map((d) => d.value), 1)
@@ -103,7 +103,18 @@ export function HBars({ data, format = fmtN }) {
   return (
     <ul className="space-y-2.5">
       {items.map((d, i) => (
-        <li key={i}>
+        <li
+          key={i}
+          onClick={onClick ? () => onClick(d) : undefined}
+          onKeyDown={onClick ? (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              onClick(d)
+            }
+          } : undefined}
+          role={onClick ? 'button' : undefined}
+          tabIndex={onClick ? 0 : undefined}
+          className={onClick ? 'cursor-pointer rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-500/40' : undefined}>
           <div className="flex items-center justify-between gap-3 mb-1">
             <span className="text-sm text-slate-600 truncate">{d.label}</span>
             <span className="text-sm font-bold text-navy-800 shrink-0">{format(d.value)}</span>

@@ -235,6 +235,7 @@ class PaymentsController extends Controller
 
                 Payment::create([
                     'bill_id' => $bill->id,
+                    'payment_verification_id' => $verification->id,
                     'document_number' => $bill->document_number,
                     'amount' => $amount,
                     'payment_period' => $verification->payment_period,

@@ -1,16 +1,26 @@
 import { useState, useCallback } from 'react'
-import { View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, RefreshControl, Image, Modal } from 'react-native'
+import { View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, RefreshControl, Image, Modal, Linking } from 'react-native'
 import { useFocusEffect } from '@react-navigation/native'
 import api from '../api'
 import { useAuth } from '../auth'
 import { fetchOfflineRead } from '../offline'
 import { can, serverMessage, isOnlineRejection } from '../rbac'
 import { useOfflineDraft } from '../useOfflineDraft'
+import { loadEvidenceFileUris } from '../offlineEvidence'
+import { evidenceKey } from '../evidenceSync.mjs'
+import { useSync } from '../sync'
 import { theme } from '../theme'
 import { Screen, Card, InfoRow, Badge, Field, Input, Btn, ChipRow, Empty, OfflineReadStatus } from '../components'
 
 const fd = (v) => (v ? String(v).slice(0, 10) : '—')
 const fm = (v) => (v === null || v === undefined ? '—' : 'US$ ' + Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }))
+const evidenceStatusText = (status) => ({
+  key_unavailable: 'Evidence cannot be unlocked. Reconnect and contact an authorized administrator.',
+  migration_failed: 'Older evidence migration failed. Reconnect and retry synchronization.',
+  corrupted: 'Evidence failed integrity verification. Reconnect and synchronize again.',
+  download_failed: 'Evidence download failed. Reconnect and retry synchronization.',
+  not_downloaded: 'Evidence has not been downloaded.',
+}[status] || 'Not saved offline')
 
 const coordOf = (d) => {
   if (d?.gps_lat && d?.gps_lng) return `${Number(d.gps_lat).toFixed(5)}, ${Number(d.gps_lng).toFixed(5)}`
@@ -21,20 +31,9 @@ const coordOf = (d) => {
   return d?.gps_coordinate || '—'
 }
 
-const blobToDataUri = (blob) =>
-  new Promise((resolve, reject) => {
-    if (blob?.data) {
-      const base64 = typeof blob.data === 'string' ? blob.data : (blob.data.base64 || blob.data)
-      if (base64) return resolve(`data:${blob.type || 'image/jpeg'};base64,${base64}`)
-    }
-    const reader = new FileReader()
-    reader.onload = () => resolve(reader.result)
-    reader.onerror = reject
-    reader.readAsDataURL(blob)
-  })
-
 export default function DiscoveryDetailScreen({ route, navigation }) {
-  const { user, canUseOfflineCache } = useAuth()
+  const { user, token, canUseOfflineCache } = useAuth()
+  const { queueAndFlush } = useSync()
   const { discoveryId } = route.params || {}
   const [d, setD] = useState(null)
   const [err, setErr] = useState('')
@@ -51,7 +50,9 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
   const [input4, setInput4] = useState('')
   const [remarks, setRemarks] = useState('')
   const [photoUris, setPhotoUris] = useState({})
+  const [photoStatuses, setPhotoStatuses] = useState({})
   const [activePhoto, setActivePhoto] = useState(null)
+  const photoKey = (photo) => `${user?.id}:${evidenceKey(photo)}`
   const { ready: actionDraftReady, error: actionDraftError, clear: clearActionDraft } = useOfflineDraft(
     `discovery-action:${discoveryId}`,
     user?.id,
@@ -69,20 +70,18 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
   )
 
   const loadPhotos = useCallback(async (photos) => {
-    if (!photos || photos.length === 0) return
-    const want = photos.map((p) => p.id).filter((id) => !(id in photoUris))
-    if (want.length === 0) return
-    const next = { ...photoUris }
-    await Promise.all(want.map(async (id) => {
-      try {
-        // Property photographs live on the discovery's evidence route.
-        const url = `/discoveries/${discoveryId}/evidence/${id}/file`
-        const r = await api.get(url, { responseType: 'blob' })
-        next[id] = await blobToDataUri(r.data)
-      } catch { next[id] = null }
-    }))
-    setPhotoUris(next)
-  }, [photoUris, discoveryId])
+    if (!photos || photos.length === 0 || user?.id == null) return
+    try {
+      const result = await loadEvidenceFileUris(photos, user.id, token)
+      const scopedUris = Object.fromEntries(Object.entries(result.uris).map(([key, uri]) => [`${user.id}:${key}`, uri]))
+      setPhotoStatuses(Object.fromEntries(
+        Object.entries(result.result.statusByKey || {}).map(([key, status]) => [`${user.id}:${key}`, status])
+      ))
+      setPhotoUris((current) => ({ ...current, ...scopedUris }))
+    } catch (error) {
+      console.warn('Could not load discovery evidence files.', error)
+    }
+  }, [token, user?.id])
 
   const load = useCallback(async () => {
     try {
@@ -93,7 +92,9 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
         allowCache: canUseOfflineCache,
         request: () => api.get(`/discoveries/${discoveryId}`),
         select: (response) => response.data?.data,
-        cacheCondition: (record) => String(record?.discovered_by) === String(user?.id),
+        cacheCondition: (record) => String(record?.discovered_by_user_id ?? record?.discovered_by) === String(user?.id)
+          || String(record?.current_owner_id) === String(user?.id)
+          || record?.workspace_authorized === true,
       })
       if (result.status === 'expired') {
         setD(null)
@@ -106,10 +107,7 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
       setD(data)
       setReadStatus(result.status)
       setSyncedAt(result.syncedAt)
-      if (result.status !== 'cached') {
-        const evidencePhotos = (data?.evidence || []).filter((e) => e.evidence_type === 'PROPERTY_PHOTO')
-        loadPhotos(evidencePhotos)
-      }
+      loadPhotos([...(data?.evidence || []), ...(data?.legacy_photos || [])])
       setErr('')
     } catch (e) {
       setReadStatus(null)
@@ -143,10 +141,21 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
   // not to a discovery, which is what made this screen report zero
   // photographs while three PROPERTY_PHOTO rows existed.
   const allEvidence = d.evidence || []
+  const legacyPhotos = d.legacy_photos || []
   const propertyPhotos = allEvidence
     .filter((e) => e.evidence_type === 'PROPERTY_PHOTO')
     .sort((a, b) => (a.sequence_no ?? 0) - (b.sequence_no ?? 0))
   const supportingEvidence = allEvidence.filter((e) => e.evidence_type !== 'PROPERTY_PHOTO')
+
+  const openSupportingEvidence = async (evidence) => {
+    const uri = photoUris[photoKey(evidence)]
+    if (!uri) return Alert.alert('File not saved', 'Synchronize this discovery while connected before opening its evidence document offline.')
+    try {
+      await Linking.openURL(uri)
+    } catch (error) {
+      Alert.alert('Cannot open document', error?.message || 'No compatible document viewer is available on this device.')
+    }
+  }
 
   const runAction = async (kind, endpoint, payload) => {
     if (!actionDraftReady) return Alert.alert('Please wait', 'The encrypted action draft is still loading.')
@@ -181,12 +190,52 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
   }
 
   const openPanel = (key, initialDecision = '') => {
-    if (!actionDraftReady || readStatus === 'cached' || readStatus === 'expired') return
+    if (!actionDraftReady) return
+    if (key !== 'offline-edit' && (readStatus === 'cached' || readStatus === 'expired')) return
     setPanel(key); setDecision(initialDecision); setInput1(''); setInput2(''); setInput3(''); setRemarks('')
     // Registration prefills the tax from the approved assessment: that figure is
     // authoritative and the API rejects a contradicting entry.
     setInput4(key === 'registration' && d?.valuation?.annual_tax != null ? String(d.valuation.annual_tax) : '')
     if (key === 'acct-review' || key === 'val-review') loadOfficers()
+  }
+
+  const openOfflineEdit = () => {
+    if (!actionDraftReady) return Alert.alert('Please wait', 'The encrypted draft is still loading.')
+    setPanel('offline-edit')
+    setInput1(d?.owner_name || '')
+    setInput2(d?.property_address || '')
+    setInput3(d?.tin || '')
+    setRemarks(d?.remarks || '')
+  }
+
+  const saveOfflineEdit = async () => {
+    if (!input2.trim()) return Alert.alert('Required', 'Enter the property address.')
+    setBusy('offline-edit')
+    try {
+      const payload = {
+        discovery_id: discoveryId,
+        owner_name: input1.trim() || undefined,
+        property_address: input2.trim(),
+        tin: input3.trim() || undefined,
+        remarks: remarks.trim() || undefined,
+      }
+      const result = await queueAndFlush('discovery_update', payload)
+      if (result.status === 'synced') await clearActionDraft()
+      Alert.alert(
+        result.status === 'synced' ? 'Discovery update synchronized' : result.status === 'failed' ? 'Update rejected or failed' : 'Update saved offline',
+        result.status === 'synced'
+          ? 'The server confirmed the discovery update.'
+          : 'The original update and payload remain in Sync for retry. The server will validate ownership and workflow state.',
+      )
+      if (result.status === 'synced') {
+        setPanel(null)
+        load()
+      }
+    } catch (error) {
+      Alert.alert('Update not saved', error?.message || 'The discovery update could not be saved securely.')
+    } finally {
+      setBusy('')
+    }
   }
 
   const actions = []
@@ -327,15 +376,15 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
               accessibilityRole="image"
               accessibilityLabel={`Property photo ${propertyPhotos[0].sequence_no ?? ''}`}
             >
-              {photoUris[propertyPhotos[0].id]
+              {photoUris[photoKey(propertyPhotos[0])]
                 ? <Image
-                    source={{ uri: photoUris[propertyPhotos[0].id] }}
+                    source={{ uri: photoUris[photoKey(propertyPhotos[0])] }}
                     style={s.heroPhoto}
                     resizeMode="cover"
                   />
                 : <View style={[s.heroPhoto, { alignItems: 'center', justifyContent: 'center' }]}>
                     {readStatus === 'cached'
-                      ? <Text style={{ color: theme.colors.textMuted }}>Photo requires a connection.</Text>
+                      ? <Text style={{ color: theme.colors.textMuted }}>{evidenceStatusText(photoStatuses[photoKey(propertyPhotos[0])])}</Text>
                       : <ActivityIndicator color={theme.colors.primary} />}
                   </View>}
             </TouchableOpacity>
@@ -348,11 +397,11 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 16, marginTop: 10 }}>
             {propertyPhotos.map((p) => (
               <TouchableOpacity key={p.id} style={s.thumbWrap} onPress={() => setActivePhoto(p)}>
-                {photoUris[p.id]
-                  ? <Image source={{ uri: photoUris[p.id] }} style={s.thumb} />
+                {photoUris[photoKey(p)]
+                  ? <Image source={{ uri: photoUris[photoKey(p)] }} style={s.thumb} />
                   : <View style={[s.thumb, { alignItems: 'center', justifyContent: 'center' }]}>
                       {readStatus === 'cached'
-                        ? <Text style={{ color: theme.colors.textMuted, fontSize: 10, textAlign: 'center' }}>Online only</Text>
+                        ? <Text style={{ color: theme.colors.textMuted, fontSize: 10, textAlign: 'center' }}>{evidenceStatusText(photoStatuses[photoKey(p)])}</Text>
                         : <ActivityIndicator color={theme.colors.primary} />}
                     </View>}
                 <Text style={s.thumbCap} numberOfLines={1}>Photo {p.sequence_no ?? '—'}</Text>
@@ -362,16 +411,38 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
         </>
       )}
 
+      {legacyPhotos.length > 0 ? (
+        <>
+          <Text style={s.sectionLabel}>RELATED EVIDENCE PHOTOS ({legacyPhotos.length})</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 16 }}>
+            {legacyPhotos.map((photo) => (
+              <TouchableOpacity key={`legacy-${photo.id}`} style={s.thumbWrap} onPress={() => setActivePhoto(photo)}>
+                {photoUris[photoKey(photo)]
+                  ? <Image source={{ uri: photoUris[photoKey(photo)] }} style={s.thumb} />
+                  : <View style={[s.thumb, { alignItems: 'center', justifyContent: 'center' }]}>
+                      <Text style={{ color: theme.colors.textMuted, fontSize: 10, textAlign: 'center' }}>{evidenceStatusText(photoStatuses[photoKey(photo)])}</Text>
+                    </View>}
+                <Text style={s.thumbCap} numberOfLines={1}>{photo.photo_reference || photo.photo_type || 'Evidence'}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </>
+      ) : null}
+
       {supportingEvidence.length > 0 && (
         <>
           <Text style={s.sectionLabel}>SUPPORTING EVIDENCE ({supportingEvidence.length})</Text>
           <Card>
             {supportingEvidence.map((e) => (
-              <InfoRow
-                key={e.id}
-                label={e.evidence_type === 'OWNERSHIP_DOCUMENT' ? 'Ownership / deed' : e.evidence_type}
-                value={`${e.original_name || '—'}${e.captured_at ? ` · ${fd(e.captured_at)}` : ''}`}
-              />
+              <TouchableOpacity key={e.id} onPress={() => openSupportingEvidence(e)}>
+                <InfoRow
+                  label={e.evidence_type === 'OWNERSHIP_DOCUMENT' ? 'Ownership / deed' : e.evidence_type}
+                  value={`${e.original_name || '—'}${e.captured_at ? ` · ${fd(e.captured_at)}` : ''}`}
+                />
+                <Text style={{ color: theme.colors.textMuted, fontSize: 11, marginLeft: 16, marginTop: -4 }}>
+                  {photoUris[photoKey(e)] ? 'Saved offline · Tap to open' : evidenceStatusText(photoStatuses[photoKey(e)])}
+                </Text>
+              </TouchableOpacity>
             ))}
           </Card>
         </>
@@ -389,6 +460,18 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
         <Card><Text style={{ color: theme.colors.textMuted, fontSize: 13 }}>No history recorded.</Text></Card>
       )}
 
+      {status === 'Draft' && can(user, 'discovery.create') ? (
+        <View style={{ paddingHorizontal: 16, marginTop: 12 }}>
+          <Btn tone="ghost" label="Edit Property Details Offline" disabled={busy !== ''} onPress={openOfflineEdit} />
+        </View>
+      ) : null}
+
+      {status === 'Returned for Correction' && can(user, 'discovery.create') ? (
+        <View style={{ paddingHorizontal: 16, marginTop: 12 }}>
+          <Btn tone="ghost" label="Edit Correction Offline" disabled={busy !== ''} onPress={openOfflineEdit} />
+        </View>
+      ) : null}
+
       {actions.length > 0 && readStatus !== 'cached' && readStatus !== 'expired' && (
         <>
           <Text style={s.sectionLabel}>ACTIONS</Text>
@@ -405,6 +488,29 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
           </View>
         </>
       )}
+
+  {readStatus !== 'expired' && panel === 'offline-edit' && (
+    <Card style={{ marginTop: 14 }}>
+      <Text style={s.panelTitle}>Edit property details offline</Text>
+      <Text style={s.panelSub}>Changes remain local until the server confirms the update. Source registration fields and official property identity are not changed here.</Text>
+      <Field label="Owner / occupant">
+        <Input value={input1} onChangeText={setInput1} placeholder="Owner or occupant name" />
+      </Field>
+      <Field label="Property address *">
+        <Input value={input2} onChangeText={setInput2} placeholder="Property address" />
+      </Field>
+      <Field label="TIN">
+        <Input value={input3} onChangeText={setInput3} placeholder="TIN" />
+      </Field>
+      <Field label="Remarks">
+        <Input value={remarks} onChangeText={setRemarks} multiline style={{ minHeight: 64, textAlignVertical: 'top' }} placeholder="Offline edit remarks" />
+      </Field>
+      <View style={{ flexDirection: 'row', gap: 8 }}>
+        <Btn tone="ghost" label="Cancel" style={{ flex: 1 }} onPress={() => setPanel(null)} disabled={busy !== ''} />
+        <Btn label="Save Offline" style={{ flex: 1 }} loading={busy === 'offline-edit'} disabled={busy !== '' || !input2.trim()} onPress={saveOfflineEdit} />
+      </View>
+    </Card>
+  )}
 
   {readStatus !== 'expired' && panel === 'acct-review' && (
     <Card style={{ marginTop: 14 }}>
@@ -481,9 +587,9 @@ export default function DiscoveryDetailScreen({ route, navigation }) {
 
       <Modal visible={!!activePhoto} transparent animationType="fade" onRequestClose={() => setActivePhoto(null)}>
         <View style={s.lightbox}>
-          {activePhoto && photoUris[activePhoto.id]
-            ? <Image source={{ uri: photoUris[activePhoto.id] }} style={s.lightboxImg} resizeMode="contain" />
-            : <ActivityIndicator color="#fff" />}
+          {activePhoto && photoUris[photoKey(activePhoto)]
+            ? <Image source={{ uri: photoUris[photoKey(activePhoto)] }} style={s.lightboxImg} resizeMode="contain" />
+            : <Text style={{ color: '#fff' }}>This photo is not available offline. Synchronize while connected to download it.</Text>}
           {activePhoto && <Text style={s.lightboxCap}>{activePhoto.photo_reference} · {activePhoto.photo_type?.replace(/_/g, ' ')}</Text>}
           <TouchableOpacity style={s.lightboxClose} onPress={() => setActivePhoto(null)}>
             <Text style={{ color: '#fff', fontWeight: '800', fontSize: 15 }}>✕ Close</Text>

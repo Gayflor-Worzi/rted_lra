@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import { useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import api, { unwrap, errMsg } from '../api'
 import { Card, Badge, Spinner, ErrorBox, PageTitle, Btn, Input, fmtDate, fmtTime, fmtMoney } from '../ui'
 import { discoveryStatusInfo, targetMetricLabel, TASK_STATUSES, CASE_STATUSES, DELIVERY_STATUSES, DISCOVERY_STATUSES, DISCOVERY_PATHS, VALUATION_STATUSES } from '../lib/constants'
 
 const TABLE_META = {
-  tasks: { title: 'Tasks', cols: ['task_reference', 'task_type', 'status', 'assigned_to', 'due_date', 'created_at'], filter: ['status', 'section'], options: { status: TASK_STATUSES, section: ['Enforcement', 'Valuation'] } },
+  tasks: { title: 'Tasks', cols: ['task_reference', 'task_type', 'section', 'status', 'stage', 'assigned_to', 'assigned_by', 'due_date', 'completed_at', 'created_at', 'remarks'], filter: ['status', 'status_group', 'task_type', 'assigned_to', 'section'], options: { status: TASK_STATUSES, status_group: ['active', 'pending', 'overdue', 'completed', 'assigned', 'escalated'] } },
   bills: { title: 'Bills', cols: ['tin', 'property_id', 'document_number', 'taxpayer_name', 'property_address', 'property_classification', 'property_type', 'tax_period', 'assessed_value', 'tax_amount', 'interest_charged', 'penalty_charged', 'total_tax_due', 'outstanding_balance', 'case_status', 'payment_status', 'account_staff', 'enforcement_officer', 'date_logged'], filter: ['case_status', 'recipient_type', 'logged_by', 'assigned_to'], options: { case_status: CASE_STATUSES, recipient_type: ['Walk-in', 'Section', 'Dispatch'] } },
   valuations: { title: 'Valuations', cols: ['valuation_reference', 'property_id', 'owner_name', 'status', 'assessed_value', 'annual_tax', 'valuation_officer', 'created_at'], filter: ['status'], options: { status: VALUATION_STATUSES } },
   visits: { title: 'Visits', cols: ['id', 'visit_date', 'delivery_status', 'officer', 'remarks', 'created_at'], filter: ['delivery_status'], options: { delivery_status: DELIVERY_STATUSES } },
@@ -38,6 +38,8 @@ const CELL = {
   outstanding_balance: (v) => fmtMoney(v),
   annual_tax: (v) => fmtMoney(v),
   due_date: (v) => fmtDate(v),
+  completed_at: (v) => fmtTime(v),
+  started_at: (v) => fmtTime(v),
   visit_date: (v) => fmtDate(v),
   date_logged: (v) => fmtDate(v),
   created_at: (v) => fmtTime(v),
@@ -69,6 +71,7 @@ function cellText(v) {
 
 export default function Drill() {
   const { table } = useParams()
+  const location = useLocation()
   const [sp, setSp] = useSearchParams()
   const [rows, setRows] = useState(null)
   const [err, setErr] = useState(null)
@@ -84,17 +87,21 @@ export default function Drill() {
 
   useEffect(() => {
     if (!meta) return
+    let active = true
     setRows(null)
+    setErr(null)
     const params = Object.fromEntries(
       Array.from(sp.entries()).filter(([, v]) => v !== ''),
     )
     api.get(`/dashboard/drill`, { params: { table, per_page: 25, page, ...params } })
       .then((r) => {
+        if (!active) return
         const d = unwrap(r).data
         setRows(d.data)
         setTotal(d.total ?? 0)
       })
-      .catch((ex) => setErr(errMsg(ex)))
+      .catch((ex) => { if (active) setErr(errMsg(ex)) })
+    return () => { active = false }
   }, [table, sp]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!meta) return <ErrorBox error={{ message: `Unknown drill table: ${table}` }} />
@@ -137,7 +144,7 @@ export default function Drill() {
               ) : (
                 <input
                   className="px-3 py-2 border border-slate-300 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500"
-                  placeholder={`Filter ${key.replace(/_/g, ' ')}…`}
+                  placeholder={table === 'tasks' && key === 'assigned_to' ? 'Filter by officer ID…' : `Filter ${key.replace(/_/g, ' ')}…`}
                   value={sp.get(key) || ''}
                   onChange={(e) => applyFilter(key, e.target.value)}
                 />
@@ -152,6 +159,17 @@ export default function Drill() {
             <label className="block text-xs font-semibold text-slate-600 mb-1">to</label>
             <Input type="date" value={sp.get('to') || ''} onChange={(e) => applyFilter('to', e.target.value)} />
           </div>
+          {table === 'tasks' && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">Date field</label>
+              <select value={sp.get('date_col') || 'due_date'} onChange={(e) => applyFilter('date_col', e.target.value)}
+                className="px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white">
+                <option value="due_date">Due date</option>
+                <option value="created_at">Created date</option>
+                <option value="completed_at">Completion date</option>
+              </select>
+            </div>
+          )}
           <div>
             <label className="block text-xs font-semibold text-slate-600 mb-1"> <span className="invisible">.</span></label>
             <Btn tone="white" onClick={reset}>Reset</Btn>
@@ -168,6 +186,7 @@ export default function Drill() {
               <thead>
                 <tr className="text-left text-[11px] uppercase tracking-wide text-slate-400 border-b border-slate-100">
                   {meta.cols.map((c) => <th key={c} className="px-5 py-2 first:pl-5">{c.replace(/_/g, ' ')}</th>)}
+                  {table === 'tasks' && <th className="px-5 py-2">Details</th>}
                 </tr>
               </thead>
               <tbody>
@@ -175,9 +194,16 @@ export default function Drill() {
                   <tr key={row.id ?? String(row.full_name) ?? row.document_number} className="border-b border-slate-50 hover:bg-slate-50/60">
                     {meta.cols.map((c) => (
                       <td key={c} className="px-5 py-2.5 whitespace-nowrap">
-                        {CELL[c] ? CELL[c](row[c], row) : (cellText(row[c]))}
+                        {table === 'tasks' && c === 'task_reference'
+                          ? <Link className="font-semibold text-brand-700 hover:underline" to={`/tasks/${row.id}`} state={{ from: `${location.pathname}${location.search}` }}>{cellText(row[c])}</Link>
+                          : CELL[c] ? CELL[c](row[c], row) : (cellText(row[c]))}
                       </td>
                     ))}
+                    {table === 'tasks' && (
+                      <td className="px-5 py-2.5 whitespace-nowrap">
+                        <Link className="text-sm font-semibold text-brand-700 hover:underline" to={`/tasks/${row.id}`} state={{ from: `${location.pathname}${location.search}` }}>View task</Link>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>

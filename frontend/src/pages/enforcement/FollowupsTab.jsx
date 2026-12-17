@@ -5,7 +5,18 @@ import { Badge, Btn, Input, Spinner, ErrorBox, PageTitle, fmtTime, taskTone } fr
 import { engagementInfo } from '../../lib/constants'
 import BillDrawer from '../../components/BillDrawer'
 
-const TRACKED = ['follow_up', 'reminder_30_day', 'demand_72_hour', 'final_enforcement', 'delivery_attempt', 'bill_delivered']
+const TRACKED = [
+  'follow_up',
+  'reminder_30_day',
+  'demand_72_hour',
+  'final_enforcement',
+  'delivery_attempt',
+  'bill_delivered',
+  'physical_visit',
+  'telephone_engagement',
+  'message_engagement',
+  'payment_follow_up',
+]
 
 export default function FollowupsTab() {
   useAuth()
@@ -16,7 +27,10 @@ export default function FollowupsTab() {
   const [drawerId, setDrawerId] = useState(null)
 
   useEffect(() => {
-    api.get('/tasks/my', { params: { per_page: 200 } })
+    // Follow-ups belong to the Enforcement workspace only. The server filters
+    // the personal task list by workspace task types so Account/Valuation work
+    // assigned to the same user never appears here.
+    api.get('/tasks/my', { params: { per_page: 200, workspace: 'enforcement' } })
       .then((r) => setTasks(unwrap(r).data))
       .catch((ex) => setErr(errMsg(ex)))
   }, [])
@@ -29,7 +43,13 @@ export default function FollowupsTab() {
         if (type && e.engagement_type !== type) continue
         const hay = String(t.bill?.property_id || '') + t.task_reference + (e.officer || '') + (e.notes || '') + (e.outcome || '')
         if (q && !hay.toLowerCase().includes(q.toLowerCase())) continue
-        out.push({ t, e, d: e.occurred_at || t.created_at })
+        out.push({
+          t,
+          e,
+          d: e.occurred_at || t.created_at,
+          formalActionId: e.formal_action_request_id ?? e.meta?.formal_action_request_id,
+          activityInfo: engagementInfo(e.engagement_type),
+        })
       }
     }
     return out.sort((a, b) => String(b.d).localeCompare(String(a.d)))
@@ -39,7 +59,7 @@ export default function FollowupsTab() {
 
   return (
     <div className="space-y-3">
-      <PageTitle sub="Engagement activity across your field work — delivery attempts, follow-ups, reminders and demands.">
+      <PageTitle sub="Canonical enforcement activity across delivery, visits, taxpayer contact and payment follow-up.">
         Follow-ups
       </PageTitle>
 
@@ -52,7 +72,7 @@ export default function FollowupsTab() {
           {TRACKED.map((t) => <option key={t} value={t}>{engagementInfo(t).label}</option>)}
         </select>
         <Input className="min-w-[220px]" placeholder="Search property, reference, officer…" value={q} onChange={(e) => setQ(e.target.value)} />
-        <span className="text-xs text-slate-400">{rows.length} engagements</span>
+        <span className="text-xs text-slate-400">{rows.length} activities</span>
       </div>
 
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
@@ -75,11 +95,16 @@ export default function FollowupsTab() {
               {rows.length === 0 && (
                 <tr><td colSpan={9} className="px-3 py-8 text-center text-slate-400">No engagement activity.</td></tr>
               )}
-              {rows.map(({ t, e }, i) => (
+              {rows.map(({ t, e, formalActionId, activityInfo }, i) => (
                 <tr key={i} className="hover:bg-slate-50">
                   <td className="px-3 py-2.5 font-semibold text-navy-800">{t.bill?.property_id || '—'}</td>
                   <td className="px-3 py-2.5 text-xs text-slate-500">{t.task_reference}</td>
-                  <td className="px-3 py-2.5"><span className="flex items-center gap-1.5"><Badge tone={engagementInfo(e.engagement_type).tone}>{engagementInfo(e.engagement_type).label}</Badge></span></td>
+                  <td className="px-3 py-2.5">
+                    <span className="flex items-center gap-1.5">
+                      <Badge tone={activityInfo.tone}>{activityInfo.label}{formalActionId ? ' execution' : ''}</Badge>
+                    </span>
+                    {formalActionId ? <span className="mt-1 block text-[10px] text-slate-400">Approved action #{formalActionId}</span> : null}
+                  </td>
                   <td className="px-3 py-2.5 text-xs text-slate-500">{e.officer}</td>
                   <td className="px-3 py-2.5"><span className="text-xs">{e.outcome || '—'}</span></td>
                   <td className="px-3 py-2.5 text-slate-500 max-w-[240px] truncate block">{e.notes || '—'}</td>

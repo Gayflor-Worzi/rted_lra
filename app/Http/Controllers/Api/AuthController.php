@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\EffectivePermissionResolver;
 use App\Services\EnforcementOfficerAssignmentService;
+use App\Services\EnforcementTaskScopeService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
@@ -134,6 +135,8 @@ class AuthController extends Controller
         if ($user->role?->name === 'Enforcement Officer') {
             $profile['organizational_assignment'] = app(EnforcementOfficerAssignmentService::class)
                 ->forOfficer($user);
+            $profile['is_team_lead'] = app(EnforcementTaskScopeService::class)
+                ->isTeamLead($user);
         }
 
         return $profile;

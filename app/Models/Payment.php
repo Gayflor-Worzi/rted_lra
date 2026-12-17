@@ -13,6 +13,7 @@ class Payment extends Model
 {
     protected $fillable = [
         'bill_id',
+        'payment_verification_id',
         'document_number',
         'amount',
         'payment_period',
@@ -39,5 +40,10 @@ class Payment extends Model
     public function verifier(): BelongsTo
     {
         return $this->belongsTo(User::class, 'verified_by');
+    }
+
+    public function verification(): BelongsTo
+    {
+        return $this->belongsTo(PaymentVerification::class, 'payment_verification_id');
     }
 }

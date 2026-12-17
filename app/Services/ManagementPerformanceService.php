@@ -51,6 +51,7 @@ class ManagementPerformanceService
             ->get();
         $staffIds = $staffAssignments->pluck('user_id')->unique();
         $targets = StaffTarget::query()
+            ->where('target_scope', 'staff')
             ->where('status', 'Approved')
             ->whereIn('user_id', $staffIds)
             ->orderBy('id')

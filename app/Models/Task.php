@@ -89,6 +89,7 @@ class Task extends Model
         '30-Day Warning',
         '72-Hour Warning',
         'Escalated',
+        'Referred to Legal',
         'Paid',
         'Partially Paid',
         'Outstanding',
@@ -113,7 +114,8 @@ class Task extends Model
         'Payment Verification' => ['Paid', 'Partially Paid', 'Outstanding', 'Payment Follow-up', 'Payment Rejected'],
         '30-Day Warning' => ['72-Hour Warning', 'Escalated', 'Payment Follow-up'],
         '72-Hour Warning' => ['Escalated', 'Payment Follow-up'],
-        'Escalated' => ['Payment Follow-up', 'Closed'],
+        'Escalated' => ['Payment Follow-up', 'Referred to Legal', 'Closed'],
+        'Referred to Legal' => ['Closed'],
         'Paid' => ['Resolved', 'Closed'],
         'Partially Paid' => ['Payment Follow-up', 'Closed'],
         'Outstanding' => ['30-Day Warning', 'Escalated'],
@@ -355,11 +357,12 @@ class Task extends Model
         ?string $notes = null,
         ?User $officer = null,
         ?\DateTimeInterface $occurredAt = null,
-        array $meta = []
+        array $meta = [],
+        ?int $formalActionRequestId = null,
     ): TaskEngagement {
         $officer ??= auth()->user();
 
-        return $this->engagements()->create([
+        $attributes = [
             'bill_id' => $this->reference_type === 'property_bill' ? $this->reference_id : null,
             'engagement_type' => $type,
             'outcome' => $outcome,
@@ -367,7 +370,12 @@ class Task extends Model
             'officer_id' => $officer?->id,
             'occurred_at' => $occurredAt ?? BusinessClock::now(),
             'meta' => $meta ?: null,
-        ]);
+        ];
+        if ($formalActionRequestId !== null) {
+            $attributes['formal_action_request_id'] = $formalActionRequestId;
+        }
+
+        return $this->engagements()->create($attributes);
     }
 
     public function previousStatus(): ?string

@@ -265,6 +265,7 @@ export default function OfficerDashboard({ showExports = true }) {
           <div className="flex items-center gap-2">
             <Btn tone="white" onClick={() => download('csv')} disabled={dl === 'csv' || loading}>{dl === 'csv' ? 'Downloading.' : 'CSV'}</Btn>
             <Btn tone="navy" onClick={() => download('pdf')} disabled={dl === 'pdf' || loading}>{dl === 'pdf' ? 'Downloading.' : 'A4 PDF'}</Btn>
+            <Btn tone="white" onClick={() => download('xlsx')} disabled={dl === 'xlsx' || loading}>{dl === 'xlsx' ? 'Downloading.' : 'Excel'}</Btn>
           </div>
         )}
       </div>
@@ -367,7 +368,7 @@ export default function OfficerDashboard({ showExports = true }) {
             <div className="flex flex-wrap gap-2">
               <Link to={myTasksTo}><Btn tone="white">📋 My Tasks</Btn></Link>
               <Link to="/enforcement?tab=records"><Btn tone="white">🗂️ Enforcement Register</Btn></Link>
-              <Link to="/enforcement?tab=followups"><Btn tone="white">📞 Record Field Visit</Btn></Link>
+              <Link to="/enforcement?tab=followups"><Btn tone="white">📞 Enforcement Follow-ups</Btn></Link>
               <Link to="/payments"><Btn tone="white">💵 Payments &amp; Notices</Btn></Link>
               {can('discovery.create') && <Link to="/enforcement?tab=discoveries"><Btn tone="navy">📡 New Discovery</Btn></Link>}
             </div>

@@ -9,7 +9,11 @@ use App\Models\User;
 use App\Services\AssignmentEligibilityService;
 use App\Services\AuditService;
 use App\Services\EffectivePermissionResolver;
+use App\Services\EnforcementOrganizationService;
+use App\Services\EnforcementTaskScopeService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 
 class UsersController extends Controller
@@ -21,12 +25,17 @@ class UsersController extends Controller
 
     public function index(Request $request)
     {
-        abort_unless($request->user()->canPermission('staff.view'), 403, 'Missing permission: staff.view');
+        $viewer = $request->user();
+        abort_unless($viewer->canPermission('staff.view'), 403, 'Missing permission: staff.view');
+
+        $pagination = $request->validate([
+            'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],
+        ]);
 
         $query = User::query()->with(['role', 'section', 'supervisor:id,full_name']);
 
-        if (in_array($request->user()->scopeLevel(), ['own', 'team', 'section'], true)) {
-            $request->user()->applyScope($query, 'id');
+        if (in_array($viewer->scopeLevel(), ['own', 'team', 'section'], true)) {
+            $viewer->applyScope($query, 'id');
         }
 
         if ($request->query('section') || $request->query('role')) {
@@ -42,12 +51,15 @@ class UsersController extends Controller
                 });
         }
 
-        $query->when($request->query('q'), fn ($q, $v) => $q->where(function ($b) use ($v) {
-            $b->where('full_name', 'like', like_term($v))->orWhere('email', 'like', like_term($v))->orWhere('staff_id', 'like', like_term($v));
+        $canSearchEmail = $viewer->hasAnyPermission(['staff.create', 'staff.edit']);
+        $query->when($request->query('q'), fn ($q, $v) => $q->where(function ($b) use ($v, $canSearchEmail) {
+            $b->where('full_name', 'like', like_term($v))
+                ->orWhere('staff_id', 'like', like_term($v))
+                ->when($canSearchEmail, fn ($search) => $search->orWhere('email', 'like', like_term($v)));
         }));
 
-        $rows = $query->orderBy('full_name')->paginate($request->query('per_page', 25))->withQueryString();
-        $rows->getCollection()->transform(fn ($u) => $this->present($u));
+        $rows = $query->orderBy('full_name')->paginate($pagination['per_page'] ?? 25)->withQueryString();
+        $rows->getCollection()->transform(fn ($u) => $this->presentForStaffList($u, $viewer));
 
         return response()->json(['data' => $rows]);
     }
@@ -74,23 +86,57 @@ class UsersController extends Controller
     }
 
     /**
-     * Active Enforcement Officers for assignment/recipient pickers on forms
-     * (bill logging, enforcement). Available to any signed-in staff member so
-     * the dropdown works for Account & Records Officers without staff.view.
-     * The full ACTIVE officer roster is returned: bill loggers must be able to
-     * hand bills to officers in any section, so scope is intentionally not
-     * applied here.
-     *
-     * Privacy (G0.2 — minimum staff info for the assigned task): personal phone
-     * is never exposed; email is only returned to staff.view holders.
+     * Active Enforcement Officers for authorized assignment and organization
+     * workflows. Regional Supervisors and Team Leads are restricted to their
+     * current organizational membership; assignment administrators retain the
+     * roster needed to route bills to Enforcement.
      */
     public function enforcementOfficers(Request $request)
     {
-        $rows = User::query()->with(['role', 'section'])
+        $actor = $request->user();
+        $scope = app(EnforcementTaskScopeService::class);
+        $query = User::query()->with(['role', 'section'])
             ->where('is_active', true)
             ->whereHas('role', fn ($r) => $r->where('name', 'Enforcement Officer'))
-            ->orderBy('full_name')
-            ->get(['id', 'full_name', 'staff_id', 'email', 'role_id', 'section_id']);
+            ->whereHas('section', fn ($section) => $section->where('code', 'ENF'));
+
+        if ($actor->role?->name === 'Enforcement Supervisor' || $scope->isTeamLead($actor)) {
+            $query->whereIn('id', $scope->memberIdsFor($actor));
+        } elseif ($actor->role?->name === 'Enforcement Officer') {
+            $query->whereKey($actor->id);
+        } elseif (
+            $actor->canPermission('bills.create')
+            || $actor->canPermission('bills.assign')
+            || ($actor->canPermission('staff.view')
+                && in_array($actor->scopeLevel(), ['system', 'division'], true))
+            || ($actor->canPermission('staff.view')
+                && $actor->scopeLevel() === 'section'
+                && $actor->section?->code === 'ENF')
+        ) {
+            // These permissions/scopes cover the existing cross-section bill
+            // routing, enforcement management, and administrative workflows.
+        } else {
+            abort(403, 'Missing permission to view Enforcement officers.');
+        }
+
+        $rows = $query->orderBy('full_name')
+            ->get(['id', 'full_name', 'staff_id', 'email', 'role_id', 'section_id', 'is_active']);
+
+        if ($request->boolean('bill_lodging')) {
+            abort_unless($actor->canPermission('bills.create'), 403, 'Missing permission: bills.create');
+            $eligibleIds = app(EnforcementOrganizationService::class)->eligibleBillDeliveryOfficerIds($rows);
+
+            return response()->json([
+                'data' => $rows
+                    ->whereIn('id', $eligibleIds)
+                    ->map(fn (User $officer) => [
+                        'id' => $officer->id,
+                        'full_name' => $officer->full_name,
+                        'staff_id' => $officer->staff_id,
+                    ])
+                    ->values(),
+            ]);
+        }
 
         $data = $rows->map(fn ($u) => array_filter([
             'id' => $u->id,
@@ -121,12 +167,50 @@ class UsersController extends Controller
         $data = $request->validate([
             'task_type' => ['required', 'string', Rule::in(AssignmentEligibilityService::assignableTaskTypes())],
         ]);
+        $actor = $request->user();
+        $hasStaffVisibility = $actor->canPermission('staff.view');
+        $hasAssignmentAuthority = $actor->hasAnyPermission([
+            'tasks.assign',
+            'tasks.reassign',
+            'bills.assign',
+            'bills.reassign',
+            'discovery.assign',
+            'discovery.review',
+            'valuation.account_review',
+            'valuation.review',
+            'valuation.approve',
+            'me.assign_walkin',
+            'me.reassign',
+        ]);
+        abort_unless($hasStaffVisibility || $hasAssignmentAuthority, 403, 'Missing permission to view assignable staff.');
+
+        $taskType = $data['task_type'];
+        $isEnforcementTask = in_array($taskType, [
+            Task::TYPE_BILL_DELIVERY,
+            Task::TYPE_ENFORCEMENT_VISIT,
+            Task::TYPE_PAYMENT_FOLLOWUP,
+        ], true);
 
         $rows = User::query()->with(['role', 'section'])
             ->where('is_active', true)
             ->orderBy('full_name')
+            ->when($isEnforcementTask && ($actor->role?->name === 'Enforcement Supervisor'
+                || app(EnforcementTaskScopeService::class)->isTeamLead($actor)), fn ($query) => $query
+                ->whereIn('id', app(EnforcementTaskScopeService::class)->memberIdsFor($actor)))
+            ->when($isEnforcementTask && $actor->role?->name === 'Enforcement Officer'
+                && ! app(EnforcementTaskScopeService::class)->isTeamLead($actor), fn ($query) => $query->whereKey($actor->id))
+            ->when($isEnforcementTask && ! $actor->canPermission('bills.assign')
+                && $actor->role?->name !== 'Enforcement Supervisor'
+                && ! app(EnforcementTaskScopeService::class)->isTeamLead($actor)
+                && $actor->role?->name !== 'Enforcement Officer'
+                && in_array($actor->scopeLevel(), ['own', 'team', 'section'], true), function ($query) use ($actor) {
+                    $actor->applyScope($query, 'id');
+                })
+            ->when(! $isEnforcementTask && in_array($actor->scopeLevel(), ['own', 'team', 'section'], true), function ($query) use ($actor) {
+                $actor->applyScope($query, 'id');
+            })
             ->get(['id', 'full_name', 'staff_id', 'is_active', 'role_id', 'section_id'])
-            ->filter(fn (User $u) => AssignmentEligibilityService::canExecuteTaskType($u, $data['task_type']))
+            ->filter(fn (User $u) => AssignmentEligibilityService::canExecuteTaskType($u, $taskType))
             ->map(fn (User $u) => [
                 'id' => $u->id,
                 'full_name' => $u->full_name,
@@ -154,8 +238,10 @@ class UsersController extends Controller
         ]);
 
         $actor = $request->user();
+        abort_unless($actor->canPermission('staff.assign_role'), 403, 'Missing permission: staff.assign_role');
 
-        $this->assertCanAssignRole($actor, Role::find($data['role_id']));
+        $this->assertAssignmentScope($actor, (int) $data['section_id'], $data['supervisor_id'] ?? null);
+        $this->assertCanAssignRole($actor, Role::find($data['role_id']), (int) $data['section_id']);
 
         $user = User::create(array_merge($data, [
             'is_active' => false,
@@ -179,9 +265,17 @@ class UsersController extends Controller
 
     public function update(Request $request, User $user)
     {
-        abort_unless($request->user()->canPermission('staff.edit'), 403, 'Missing permission: staff.edit');
+        $actor = $request->user();
+        abort_unless($actor->canPermission('staff.edit'), 403, 'Missing permission: staff.edit');
 
-        $this->assertTargetInScope($request->user(), $user);
+        $this->assertTargetInScope($actor, $user);
+        abort_if($request->exists('password'), 422, 'Password changes must use the dedicated password-reset action.');
+
+        $setsTemporaryPassword = $request->filled('temporary_password');
+        if ($setsTemporaryPassword) {
+            abort_unless($actor->isSystemAdministrator(), 403, 'Only the System Administrator can assign a temporary password.');
+            abort_if((int) $actor->id === (int) $user->id, 403, 'You cannot assign a temporary password to your own account.');
+        }
 
         $data = $request->validate([
             'full_name' => 'sometimes|string|max:255',
@@ -191,29 +285,59 @@ class UsersController extends Controller
             'email' => ['sometimes', 'email', 'max:255', Rule::unique('users', 'email')->ignore($user->id)],
             'phone' => ['sometimes', 'nullable', 'string', 'max:40'],
             'staff_id' => ['sometimes', 'nullable', 'string', 'max:40', Rule::unique('users', 'staff_id')->ignore($user->id)],
-            'password' => ['sometimes', 'string', 'min:8'],
+            'temporary_password' => 'sometimes|nullable|string|min:8',
         ]);
+        $temporaryPassword = $data['temporary_password'] ?? null;
+        unset($data['temporary_password']);
+
+        $sectionId = (int) ($data['section_id'] ?? $user->section_id);
+        $supervisorId = array_key_exists('supervisor_id', $data) ? $data['supervisor_id'] : $user->supervisor_id;
+        $this->assertAssignmentScope($request->user(), $sectionId, $supervisorId);
 
         if (isset($data['role_id']) && $data['role_id'] != $user->role_id) {
-            $this->assertCanAssignRole($request->user(), Role::find($data['role_id']));
+            abort_unless($request->user()->canPermission('staff.assign_role'), 403, 'Missing permission: staff.assign_role');
+            $this->assertCanAssignRole($request->user(), Role::find($data['role_id']), $sectionId);
         }
 
         $oldRoleId = $user->role_id;
         $oldRole = $user->role?->name;
+        $wasResetRequired = $user->must_reset_password;
 
-        $user->update($data);
+        DB::transaction(function () use ($actor, $data, $oldRole, $oldRoleId, $request, $setsTemporaryPassword, $temporaryPassword, $user, $wasResetRequired): void {
+            if ($setsTemporaryPassword) {
+                $data['password'] = Hash::make($temporaryPassword);
+                $data['must_reset_password'] = true;
+            }
 
-        if (isset($data['role_id']) && (int) $data['role_id'] !== (int) $oldRoleId) {
-            $this->audit->record($user, 'user.role_changed', $request->user()->id, [
-                'role_id' => $oldRoleId,
-                'role' => $oldRole,
-            ], [
-                'role_id' => (int) $data['role_id'],
-                'role' => Role::find($data['role_id'])?->name,
-            ]);
-        }
+            $user->update($data);
 
-        return response()->json(['data' => $this->present($user->fresh(['role', 'section'])), 'message' => 'Account updated.']);
+            if ($setsTemporaryPassword) {
+                $user->tokens()->delete();
+                $this->audit->record($user, 'user.temporary_password_assigned', $actor->id, [
+                    'must_reset_password' => $wasResetRequired,
+                ], [
+                    'must_reset_password' => true,
+                    'outcome' => 'temporary_password_assigned',
+                ], $request->ip());
+            }
+
+            if (isset($data['role_id']) && (int) $data['role_id'] !== (int) $oldRoleId) {
+                $this->audit->record($user, 'user.role_changed', $actor->id, [
+                    'role_id' => $oldRoleId,
+                    'role' => $oldRole,
+                ], [
+                    'role_id' => (int) $data['role_id'],
+                    'role' => Role::find($data['role_id'])?->name,
+                ]);
+            }
+        });
+
+        return response()->json([
+            'data' => $this->present($user->fresh(['role', 'section'])),
+            'message' => $setsTemporaryPassword
+                ? 'Account updated. The temporary password is assigned and must be changed at next login.'
+                : 'Account updated.',
+        ]);
     }
 
     public function setActive(Request $request, User $user)
@@ -258,18 +382,17 @@ class UsersController extends Controller
      */
     public function forcePasswordReset(Request $request, User $user)
     {
-        abort_unless($request->user()->canPermission('staff.edit'), 403, 'Missing permission: staff.edit');
-
+        $actor = $request->user();
+        abort_unless($actor->canPermission('staff.edit'), 403, 'Missing permission: staff.edit');
         abort_unless($user->is_active, 422, 'Cannot force a password reset on a deactivated account.');
 
-        $this->audit->record($user, 'user.password_reset_forced', $request->user()->id, [
+        $this->audit->record($user, 'user.password_reset_forced', $actor->id, [
             'must_reset_password' => $user->must_reset_password,
         ], [
             'must_reset_password' => true,
         ]);
 
         $user->update(['must_reset_password' => true]);
-        // End current sessions: the holder must sign in again and reset first.
         $user->tokens()->delete();
 
         return response()->json([
@@ -378,7 +501,7 @@ class UsersController extends Controller
         }
     }
 
-    private function assertCanAssignRole(User $actor, ?Role $role): void
+    private function assertCanAssignRole(User $actor, ?Role $role, int $sectionId): void
     {
         abort_unless($role, 422, 'Role not found.');
 
@@ -393,6 +516,7 @@ class UsersController extends Controller
         if ($role->isSystemAdministrator()) {
             abort(403, 'Only a System Administrator can grant that role.');
         }
+        abort_unless((int) $role->section_id === $sectionId, 403, 'Role belongs to a different section.');
 
         $operational = [
             'Account & Records Officer', 'Account Supervisor', 'Enforcement Officer',
@@ -400,6 +524,28 @@ class UsersController extends Controller
         ];
 
         abort_unless(in_array($role->name, $operational, true), 403, "You may not create that role's accounts.");
+    }
+
+    private function assertAssignmentScope(User $actor, int $sectionId, ?int $supervisorId): void
+    {
+        if ($actor->isSystemAdministrator()) {
+            return;
+        }
+
+        abort_unless((int) $actor->section_id === $sectionId, 403, 'You may only assign staff within your own section.');
+
+        if ($supervisorId === null) {
+            return;
+        }
+
+        $supervisor = User::query()->findOrFail($supervisorId);
+        abort_unless((int) $supervisor->section_id === $sectionId, 403, 'Supervisor must belong to the assigned section.');
+
+        if (in_array($actor->scopeLevel(), ['own', 'team'], true)) {
+            $scoped = User::query()->whereKey($supervisor->id);
+            $actor->applyScope($scoped, 'id');
+            abort_unless($scoped->exists(), 403, 'Supervisor is outside your data scope.');
+        }
     }
 
     private function present(User $user): array
@@ -420,5 +566,30 @@ class UsersController extends Controller
             'supervisor' => $user->relationLoaded('supervisor') ? $user->supervisor?->full_name : null,
             'supervisor_id' => $user->supervisor_id,
         ];
+    }
+
+    private function presentForStaffList(User $user, User $viewer): array
+    {
+        $data = [
+            'id' => $user->id,
+            'staff_id' => $user->staff_id,
+            'full_name' => $user->full_name,
+            'is_active' => $user->is_active,
+            'role' => $user->relationLoaded('role') ? $user->role?->name : null,
+            'role_id' => $user->role_id,
+            'section' => $user->relationLoaded('section') ? $user->section?->name : null,
+            'section_id' => $user->section_id,
+            'supervisor' => $user->relationLoaded('supervisor') ? $user->supervisor?->full_name : null,
+            'supervisor_id' => $user->supervisor_id,
+        ];
+
+        if ($viewer->hasAnyPermission(['staff.create', 'staff.edit'])) {
+            $data['email'] = $user->email;
+            $data['phone'] = $user->phone;
+            $data['must_reset_password'] = $user->must_reset_password;
+            $data['last_login_at'] = $user->last_login_at?->toISOString();
+        }
+
+        return $data;
     }
 }

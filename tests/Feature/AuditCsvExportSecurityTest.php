@@ -66,12 +66,13 @@ class AuditCsvExportSecurityTest extends TestCase
         }
         fclose($stream);
 
-        $this->assertSame(['Audit Trail — All records'], $rows[0]);
-        $this->assertSame([null], $rows[2]);
-        $headers = ['ID', 'Action', 'Actor', 'Auditable', 'Auditable ID', 'IP Address', 'Hash', 'Details', 'Created At'];
-        $this->assertSame($headers, $rows[3]);
+        $headers = [
+            'Audit Record #', 'Action', 'Actor', 'Record Type', 'Record Reference',
+            'IP Address', 'Integrity Hash', 'Change Summary', 'Occurred At',
+        ];
+        $this->assertSame($headers, $rows[0]);
 
-        $exported = collect(array_slice($rows, 4))->keyBy(fn ($row) => $row[1]);
+        $exported = collect(array_slice($rows, 1))->keyBy(fn ($row) => $row[1]);
         foreach (['=EQUAL', '+PLUS', '-MINUS', '@AT'] as $action) {
             $row = $exported->get("'".$action);
             $this->assertNotNull($row, "Expected neutralized action value for {$action}.");
@@ -79,14 +80,14 @@ class AuditCsvExportSecurityTest extends TestCase
             $this->assertSame("'@Audit Actor", $row[2]);
             $this->assertSame("'".$action, $row[5]);
             $this->assertSame("'".$action.'-HASH', $row[6]);
-            $this->assertSame('{"value":"=DETAIL"}', $row[7]);
+            $this->assertSame('Value: =DETAIL', $row[7]);
         }
 
-        $quotedRow = collect(array_slice($rows, 4))->first(fn ($row) => $row[1] === 'Ordinary action');
+        $quotedRow = collect(array_slice($rows, 1))->first(fn ($row) => $row[1] === 'Ordinary action');
         $this->assertNotNull($quotedRow);
         $this->assertSame('PropertyBill', $quotedRow[3]);
         $this->assertSame(12345, (int) $quotedRow[4]);
-        $this->assertSame("ordinary, \"quoted\"\nline", json_decode($quotedRow[7], true)['comment']);
+        $this->assertSame('Comment: ordinary, "quoted"'."\n".'line', $quotedRow[7]);
         $this->assertSame("192.0.2.1, \"quoted\"\nline", $quotedRow[5]);
     }
 }

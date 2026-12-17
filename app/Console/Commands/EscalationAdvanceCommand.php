@@ -7,15 +7,14 @@ use App\Services\EscalationService;
 use Illuminate\Console\Command;
 
 /**
- * Advances every delivered, unpaid bill through the statutory escalation ladder
- * (30-Day Reminder → 72-Hour Demand → Final Enforcement → Closure). Schedule on
- * cron; also callable by hand: php artisan enforcement:escalate.
+ * Reports eligible statutory escalation steps. Execution requires an approved
+ * request through the manager decision workflow, never this scheduled command.
  */
 class EscalationAdvanceCommand extends Command
 {
     protected $signature = 'enforcement:escalate {--dry-run : Report eligibility without mutating}';
 
-    protected $description = 'Auto-advance unpaid bills through the escalation ladder';
+    protected $description = 'Report eligible escalation steps without bypassing manager approval';
 
     public function handle(EscalationService $escalation): int
     {
@@ -29,6 +28,7 @@ class EscalationAdvanceCommand extends Command
             ->get();
 
         $moved = 0;
+        $awaitingApproval = 0;
         foreach ($bills as $bill) {
             $result = $escalation->evaluate($bill);
 
@@ -37,7 +37,7 @@ class EscalationAdvanceCommand extends Command
             }
 
             if ($dryRun) {
-                $this->line("  [DRY-RUN] Bill {$bill->document_number}: eligible for {$result['eligible_action']} ({$result['reason']})");
+                $this->line("  [DRY-RUN] Bill {$bill->document_number}: {$result['eligible_action']} requires an approved escalation request ({$result['reason']})");
 
                 continue;
             }
@@ -46,10 +46,14 @@ class EscalationAdvanceCommand extends Command
             if ($stage) {
                 $moved++;
                 $this->line("  Advanced bill {$bill->document_number} → {$stage}");
+            } else {
+                $awaitingApproval++;
             }
         }
 
-        $this->info($dryRun ? "Dry-run complete. {$bills->count()} bills evaluated." : "Escalation pass complete — {$moved} bills advanced.");
+        $this->info($dryRun
+            ? "Dry-run complete. {$bills->count()} bills evaluated; eligible actions require an approved escalation request."
+            : "Escalation pass complete — {$moved} bills advanced; {$awaitingApproval} awaiting approved requests.");
 
         return self::SUCCESS;
     }

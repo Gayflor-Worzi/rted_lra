@@ -1,3 +1,7 @@
+export function shouldRestoreDraft({ hasUserEdited, currentValue, initialValue }) {
+  return !hasUserEdited && currentValue === initialValue
+}
+
 function requireOwner(userId) {
   if (userId === null || userId === undefined || String(userId).trim() === '') {
     throw new Error('An authenticated account is required to access offline drafts.')

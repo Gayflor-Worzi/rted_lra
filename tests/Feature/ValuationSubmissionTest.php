@@ -83,7 +83,7 @@ class ValuationSubmissionTest extends TestCase
             'assessment_date' => now()->toDateString(),
             'photos' => 'proof://VAL-TEST-0001',
             'reassessed_value' => 76000,
-            'applicable_tax_rate' => 1.5,
+            'applicable_tax_rate' => 0.25,
             'valuation_officer_id' => $officer->id,
         ]);
 
@@ -124,6 +124,11 @@ class ValuationSubmissionTest extends TestCase
         $this->assertNull($valuation->annual_tax);
 
         Sanctum::actingAs($this->valOfficer());
+        $this->putJson("/api/v1/valuations/{$valuation->id}", [
+            'applicable_tax_rate' => 1.5,
+        ])->assertOk();
+        $this->assertSame('0.2500', $valuation->fresh()->applicable_tax_rate);
+
         $res = $this->postJson("/api/v1/valuations/{$valuation->id}/submit", [
             'reassessed_value' => 76000,
             'applicable_tax_rate' => 1.5,
@@ -131,9 +136,9 @@ class ValuationSubmissionTest extends TestCase
 
         $this->assertSame(Valuation::STATUS_SUBMITTED_TO_MANAGER, $res['status']);
         $this->assertEqualsWithDelta(76000, (float) $res['assessed_value'], 0.01);
-        // 76,000 at 1.5% is 1,140.00 — derived, exactly as the form's own preview shows.
-        $this->assertEqualsWithDelta(1140.00, (float) $res['annual_tax'], 0.01);
-        $this->assertEqualsWithDelta(1140.00, (float) $res['total_tax_payable'], 0.01);
+        $this->assertEqualsWithDelta(0.25, (float) $res['applicable_tax_rate'], 0.0001);
+        $this->assertEqualsWithDelta(190.00, (float) $res['annual_tax'], 0.01);
+        $this->assertEqualsWithDelta(190.00, (float) $res['total_tax_payable'], 0.01);
     }
 
     public function test_the_submission_reaches_the_valuation_manager_review_queue(): void
@@ -143,7 +148,7 @@ class ValuationSubmissionTest extends TestCase
         Sanctum::actingAs($this->valOfficer());
         $this->postJson("/api/v1/valuations/{$valuation->id}/submit", [
             'reassessed_value' => 76000,
-            'applicable_tax_rate' => 1.5,
+            'applicable_tax_rate' => 0.25,
         ])->assertOk();
 
         // The manager can now act on it, which is only possible if the task reached them.
@@ -160,13 +165,13 @@ class ValuationSubmissionTest extends TestCase
         Sanctum::actingAs($this->valOfficer());
         $this->postJson("/api/v1/valuations/{$valuation->id}/submit", [
             'reassessed_value' => 76000,
-            'applicable_tax_rate' => 1.5,
+            'applicable_tax_rate' => 0.25,
         ])->assertOk();
 
         // Same cycle, same officer: the stage has moved on, so it is refused.
         $this->postJson("/api/v1/valuations/{$valuation->id}/submit", [
             'reassessed_value' => 76000,
-            'applicable_tax_rate' => 1.5,
+            'applicable_tax_rate' => 0.25,
         ])->assertStatus(422);
     }
 
@@ -231,12 +236,13 @@ class ValuationSubmissionTest extends TestCase
         );
     }
 
-    public function test_an_explicitly_supplied_assessed_value_still_takes_precedence(): void
+    public function test_an_explicitly_supplied_assessed_value_and_tax_are_honored_for_commercial_property(): void
     {
         // The bulk submit on the valuations list sends assessed_value and annual_tax
         // directly. That path must keep behaving as it did: an explicit tax is honoured
         // rather than recomputed from the rate.
         $valuation = $this->assessedByTheForm();
+        $valuation->update(['property_classification' => 'Commercial']);
 
         Sanctum::actingAs($this->valOfficer());
         $res = $this->postJson("/api/v1/valuations/{$valuation->id}/submit", [
@@ -310,7 +316,7 @@ class ValuationSubmissionTest extends TestCase
         Sanctum::actingAs($this->valOfficer());
         $this->postJson("/api/v1/valuations/{$valuation->id}/submit", [
             'reassessed_value' => 76000,
-            'applicable_tax_rate' => 1.5,
+            'applicable_tax_rate' => 0.25,
         ])->assertOk()->assertJsonPath('data.status', Valuation::STATUS_SUBMITTED_TO_MANAGER);
     }
 

@@ -29,8 +29,8 @@ use Tests\TestCase;
  */
 class Gate1WorkflowsTest extends TestCase
 {
-    use RefreshDatabase;
     use ApprovedEnforcementAssignments;
+    use RefreshDatabase;
 
     protected function setUp(): void
     {
@@ -562,7 +562,7 @@ class Gate1WorkflowsTest extends TestCase
 
     /**
      * The applicable tax rate is a percentage, and real rates are not always whole
-     * numbers: 1.5, 0.025 and 3.5 are all valid. The column is decimal(8,4) and the
+     * numbers: 1.5, 0.25 and 3.5 are all valid. The column is decimal(8,4) and the
      * field must keep four decimal places of precision rather than rounding a
      * sub-1 rate away to 0.
      */
@@ -586,11 +586,11 @@ class Gate1WorkflowsTest extends TestCase
             ->assertCreated()->json('data.id');
         $valuation = Valuation::findOrFail($valuationId);
 
-        // A rate below 1% must survive, not be flattened to zero.
+        // Rates are percentage points: 0.25 means 0.25%, not 0.025%.
         $this->putJson("/api/v1/valuations/{$valuationId}", [
-            'applicable_tax_rate' => 0.025,
+            'applicable_tax_rate' => 0.25,
         ])->assertOk();
-        $this->assertSame('0.0250', $valuation->fresh()->applicable_tax_rate);
+        $this->assertSame('0.2500', $valuation->fresh()->applicable_tax_rate);
 
         // 1.5 and 3.5 are the everyday case.
         foreach (['1.5' => '1.5000', '3.5' => '3.5000'] as $sent => $stored) {
@@ -610,16 +610,16 @@ class Gate1WorkflowsTest extends TestCase
         $this->postJson("/api/v1/valuations/{$valuationId}/submit", [
             'assessed_value' => 1000000.00,
             'annual_tax' => 250.00,
-            'applicable_tax_rate' => 0.025,
+            'applicable_tax_rate' => 0.25,
             'remarks' => 'Fractional rate assessment.',
         ])->assertOk();
 
-        $this->assertSame('0.0250', $valuation->fresh()->applicable_tax_rate);
+        $this->assertSame('0.2500', $valuation->fresh()->applicable_tax_rate);
         $this->assertSame(Valuation::STATUS_SUBMITTED_TO_MANAGER, $valuation->fresh()->status);
 
-        // 0.025% of 1,000,000 is 250.00 — the rate is applied as a real fraction.
+        // 0.25% of 1,000,000 is 2,500.00.
         $this->assertEqualsWithDelta(
-            250.00,
+            2500.00,
             (float) $valuation->fresh()->applicable_tax_rate / 100 * 1000000.00,
             0.000001
         );

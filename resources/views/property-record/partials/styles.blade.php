@@ -1,4 +1,4 @@
-﻿{{--
+{{--
     The document's stylesheet, shared by the PDF and browser renderers.
 
     Fixed rather than fluid on purpose: the PDF renderer cannot measure text,
@@ -13,7 +13,7 @@
     <style>
         @page {
             size: A4 landscape;
-            margin: 11mm 11mm 16mm 11mm;
+            margin: 8mm 8mm 12mm 8mm;
         }
 
         * { box-sizing: border-box; }
@@ -30,11 +30,12 @@
         .masthead {
             display: table;
             width: 100%;
-            border-bottom: 2px solid #0f2d4a;
-            padding-bottom: 3mm;
-            margin-bottom: 3mm;
+            border-bottom: 3px solid #9b111e;
+            padding-bottom: 2mm;
+            margin-bottom: 2mm;
         }
         .masthead-left  { display: table-cell; width: 46%; vertical-align: middle; }
+        .agency-logo { display: inline-block; max-width: 42mm; max-height: 14mm; margin-right: 3mm; vertical-align: middle; }
         .masthead-right { display: table-cell; vertical-align: middle; text-align: right; }
 
         .agency {
@@ -156,7 +157,7 @@
         .col  { display: table-cell; width: 33.33%; vertical-align: top; }
         .col + .col { padding-left: 2.2mm; }
 
-        .block { margin-bottom: 2.6mm; }
+        .block { margin-bottom: 1.8mm; }
 
         /* ---- photographs ---------------------------------------------- */
         .photo-grid { display: table; width: 100%; border-spacing: 2mm 0; margin-left: -2mm; }
@@ -189,7 +190,7 @@
             display: block;
             margin: 0 auto;
             max-width: 100%;
-            max-height: 46mm;
+            max-height: 38mm;
         }
 
         figcaption {
@@ -200,7 +201,7 @@
         }
         .photo-ref { font-weight: bold; color: #0f2d4a; }
         .missing {
-            height: 46mm;
+            height: 38mm;
             border: 1px dashed #94a3b8;
             color: #64748b;
             font-size: 6.4pt;
@@ -289,4 +290,5 @@
             font-weight: bold;
             color: #1e293b;
         }
+
     </style>

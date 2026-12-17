@@ -86,7 +86,7 @@ export const fmtValue = (n, absent = 'Not yet assessed') => {
 /**
  * Editable-number formatter. Money and rate columns are stored as fixed-scale
  * decimals, so the API hands back "1.5000" and "0.0250" for values an officer
- * entered as 1.5 and 0.025. Trailing zeros are padding, not information, so they
+ * entered as 1.5 and 0.25. Trailing zeros are padding, not information, so they
  * are trimmed for display and for number inputs — otherwise re-opening a saved
  * form silently rewrites what was typed. Only trailing zeros are touched: the
  * digits, the decimal point, and any leading minus survive, and an empty field

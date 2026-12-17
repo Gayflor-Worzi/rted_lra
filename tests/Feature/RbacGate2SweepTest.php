@@ -74,4 +74,26 @@ class RbacGate2SweepTest extends TestCase
             $this->getJson($url)->assertStatus($code, $label);
         }
     }
+
+    public function test_operational_and_analytics_exports_require_reports_export_in_addition_to_view_access(): void
+    {
+        $valuationManager = $this->user('val.manager@test.lra');
+        $this->assertTrue($valuationManager->canPermission('reports.view'));
+        $this->assertFalse($valuationManager->canPermission('reports.export'));
+
+        Sanctum::actingAs($valuationManager);
+        $this->getJson('/api/v1/reports/valuations')->assertOk();
+        $this->get('/api/v1/reports/valuations/export')->assertForbidden();
+        $this->get('/api/v1/reports/valuations/export?format=xlsx')->assertForbidden();
+        $this->get('/api/v1/dashboard/analytics/export?metric=tasks')->assertForbidden();
+        $this->get('/api/v1/dashboard/analytics/export?metric=tasks&format=xlsx')->assertForbidden();
+
+        $assistantCommissioner = $this->user('ac@test.lra');
+        $this->assertTrue($assistantCommissioner->canPermission('reports.view'));
+        $this->assertTrue($assistantCommissioner->canPermission('reports.export'));
+
+        Sanctum::actingAs($assistantCommissioner);
+        $this->get('/api/v1/reports/bills/export?format=csv')->assertOk();
+        $this->get('/api/v1/dashboard/analytics/export?metric=tasks&format=csv')->assertOk();
+    }
 }

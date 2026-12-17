@@ -66,13 +66,12 @@ export const TRANSITION_ACTION = {
 
 // Canonical option lists for form dropdowns (shared across all forms).
 export const PROPERTY_CLASSIFICATIONS = [
-  'Residential',
-  'Commercial',
-  'Industrial',
+  'Developed Land Residential',
+  'Developed Land Commercial',
+  'Developed LandIndustrial',
   'Unimproved Land',
   'Residential Building on public land', 
   'Commercial Building on public land', 
-  'Developed Land Residential',
   'Vacant land',
   'Mixed Use',
 ]
@@ -119,17 +118,21 @@ export const VISIT_STATUSES = [
 // task timeline (mirror of TaskEngagement::TYPES).
 export const ENGAGEMENT_INFO = {
   delivery_attempt:   { label: 'Delivery attempt', tone: 'blue', icon: '📍' },
-  bill_delivered:     { label: 'Bill delivered', tone: 'green', icon: '📮' },
+  bill_delivered:     { label: 'Bill delivery', tone: 'green', icon: '📮' },
   follow_up:          { label: 'Follow-up', tone: 'brand', icon: '📞' },
-  reminder_30_day:    { label: '30-Day Reminder', tone: 'amber', icon: '📅' },
-  demand_72_hour:     { label: '72-Hour Demand', tone: 'amber', icon: '⏱️' },
+  reminder_30_day:    { label: '30-Day Reminder Notice', tone: 'amber', icon: '📅' },
+  demand_72_hour:     { label: '72-Hour Demand Notice', tone: 'amber', icon: '⏱️' },
   final_enforcement:  { label: 'Final enforcement', tone: 'red', icon: '🚨' },
   closure:            { label: 'Closure', tone: 'slate', icon: '🔒' },
   payment_claim:      { label: 'Payment claim', tone: 'navy', icon: '🧾' },
   verification:       { label: 'Payment verification', tone: 'blue', icon: '✅' },
   payment_confirmed:  { label: 'Payment confirmed', tone: 'green', icon: '💰' },
-  assignment:         { label: 'Assignment', tone: 'slate', icon: '👤' },
+  next_Followup:      { label: 'Next Follow-up', tone: 'slate', icon: '👤' },
   note:               { label: 'Note', tone: 'slate', icon: '🗒️' },
+  physical_visit:     { label: 'Physical visit / follow-up', tone: 'blue', icon: '📍' },
+  telephone_engagement: { label: 'Telephone engagement', tone: 'brand', icon: '☎️' },
+  message_engagement: { label: 'Message engagement', tone: 'brand', icon: '✉️' },
+  payment_follow_up:  { label: 'Payment follow-up', tone: 'amber', icon: '💬' },
 }
 
 export const engagementInfo = (t) => ENGAGEMENT_INFO[t] || { label: t, tone: 'slate', icon: '•' }
@@ -272,8 +275,9 @@ export const VALUATION_LADDER = [
   'Completed',
 ]
 
-// Staff Target metrics grouped by the staff function they belong to, with a
-// friendly label (mirror of StaffTarget::METRICS).
+// Performance metric catalogue, grouped by staff function, with a friendly label
+// (mirror of StaffTarget::METRICS). This is the single shared list for both
+// individual staff targets and section targets — do not create a second one.
 export const TARGET_METRICS = {
   'Account & Record': [
     { value: 'bills_logged', label: 'Bills logged' },

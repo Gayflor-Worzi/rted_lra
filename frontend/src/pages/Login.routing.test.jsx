@@ -50,7 +50,7 @@ afterEach(async () => {
 })
 
 describe('login navigation with React Router 7', () => {
-  it('shows the current Android app version and public release download', async () => {
+  it('shows the current Android app version and EAS preview build link', async () => {
     await act(async () => root.render(
       <MemoryRouter initialEntries={['/login']}>
         <Routes>
@@ -60,7 +60,7 @@ describe('login navigation with React Router 7', () => {
     ))
 
     const download = mount.querySelector(
-      'a[href="https://github.com/Gayflor-Worzi/rted_lra/releases/download/v1.0.1/retd-lra-field-1.0.4.apk"]',
+      'a[href="https://expo.dev/accounts/gayflor1/projects/retd-lra-field/builds/08d9f972-dd00-4c1b-b784-62a32cccc439"]',
     )
     expect(download).not.toBeNull()
     expect(mount.textContent).toContain('Field App v1.0.4')

@@ -221,6 +221,7 @@ export default function HomeScreen() {
   // computed from those same presented target values.
   const targets = Array.isArray(perf.targets) ? perf.targets : []
   const overall = perf.overall || null
+  const metricGroups = Array.isArray(overall?.metric_groups) ? overall.metric_groups : []
   const overallProgress = performanceProgress(overall?.completion_rate)
 
   const taskOverview = data?.task_overview || {}
@@ -495,11 +496,47 @@ export default function HomeScreen() {
                   </TouchableOpacity>
                 </View>
                 {overall?.has_targets ? (
+                  metricGroups.length > 1 ? (
+                    <View>
+                      {metricGroups.map((group) => {
+                        const progress = performanceProgress(group.achievement_percent)
+                        return (
+                          <View key={`${group.metric}-${group.measurement_unit || ''}`} style={[styles.overallBox, { marginBottom: 8 }]}>
+                            <View style={styles.overallTop}>
+                              <View style={{ flex: 1 }}>
+                                <Text style={styles.overallSub}>
+                                  {group.metric_label || metricLabel(group.metric)} · {group.measurement_unit || 'Unspecified unit'} · {group.targets_count} target(s)
+                                </Text>
+                                <Text style={styles.overallSub}>
+                                  {group.achieved_value == null
+                                    ? 'Achievement calculation unavailable'
+                                    : `Achieved ${fmtPerformanceNum(group.achieved_value)} of ${fmtPerformanceNum(group.target_value)}`}
+                                </Text>
+                              </View>
+                              <View style={{ alignItems: 'flex-end' }}>
+                                <Text style={styles.overallPct}>{progress.label}</Text>
+                                <Text style={styles.overallPctLabel}>
+                                  {group.calculation_status === 'calculated' ? 'verified' : 'unavailable'}
+                                </Text>
+                              </View>
+                            </View>
+                            {progress.width !== null && (
+                              <View style={styles.overallBarTrack}>
+                                <View style={[styles.overallBarFill, { width: `${progress.width}%` }]} />
+                              </View>
+                            )}
+                          </View>
+                        )
+                      })}
+                    </View>
+                  ) : (
                   <View style={styles.overallBox}>
                     <View style={styles.overallTop}>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.overallSub}>
-                          Achieved {fmtPerformanceNum(overall.achieved_value)} of {fmtPerformanceNum(overall.target_value)}
+                          {overall.calculation_status === 'unsupported'
+                            ? 'Achievement calculation unavailable'
+                            : `Achieved ${fmtPerformanceNum(overall.achieved_value)} of ${fmtPerformanceNum(overall.target_value)}`}
                         </Text>
                       </View>
                       <View style={{ alignItems: 'flex-end' }}>
@@ -518,6 +555,7 @@ export default function HomeScreen() {
                       <OverallStat label="Targets included" value={fmtPerformanceNum(overall.targets_count)} />
                     </View>
                   </View>
+                  )
                 ) : overall ? (
                   <Text style={styles.cardHint}>No approved performance targets for your account yet.</Text>
                 ) : (
@@ -552,7 +590,9 @@ export default function HomeScreen() {
                           </View>
                           <View style={styles.targetValues}>
                             <Text style={styles.targetValueText}>
-                              {fmtPerformanceNum(t.achieved_value)} / {fmtPerformanceNum(t.target_value)}{t.measurement_unit ? ` ${t.measurement_unit}` : ''}
+                              {t.calculation_status === 'unsupported'
+                                ? 'Achievement unavailable'
+                                : `${fmtPerformanceNum(t.achieved_value)} / ${fmtPerformanceNum(t.target_value)}${t.measurement_unit ? ` ${t.measurement_unit}` : ''}`}
                             </Text>
                             <Text style={styles.targetPct}>{progress.label}</Text>
                           </View>

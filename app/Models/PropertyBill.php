@@ -49,6 +49,7 @@ class PropertyBill extends Model
         '30-Day Warning',
         '72-Hour Warning',
         'Escalated',
+        'Referred to Legal',
         'Under Verification',
         'Resolved',
         'Closed',

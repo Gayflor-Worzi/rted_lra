@@ -67,13 +67,52 @@ class StaffTarget extends Model
         'completed_tasks',
         'valuations',
         'reassessments',
-        'valuation_corrections',
         'approved_valuations',
         'collections_amount',
     ];
 
+    /**
+     * Metrics that have a verified section-level achievement calculation,
+     * grouped by the operational section whose staff produce them.
+     *
+     * Section achievement is attributed from each staff member's own
+     * operational records while assigned to the section (see
+     * SectionPerformanceService::actualFor()), so a metric belongs here only
+     * when computeAchievedValue() counts records owned by that section's staff.
+     * Metrics without such a calculation (M&E activity metrics, the free-form
+     * 'custom' indicator and the uncalculated 'valuation_corrections') are
+     * deliberately absent: offering them for a section target would store a
+     * target that can never be measured.
+     */
+    public const SECTION_METRICS = [
+        'ACCT' => [
+            'bills_logged',
+            'bills_processed',
+            'payment_verifications',
+            'records_amended',
+            'data_quality_completed',
+            'collections_amount',
+        ],
+        'ENF' => [
+            'bills_delivered',
+            'visits',
+            'payment_followups',
+            'reminder_notices',
+            'hour_72_demands',
+            'enforcement_cases',
+            'completed_tasks',
+        ],
+        'VAL' => [
+            'valuations',
+            'reassessments',
+            'approved_valuations',
+        ],
+    ];
+
     protected $fillable = [
         'user_id',
+        'target_scope',
+        'section_id',
         'section',
         'metric',
         'target_value',
@@ -103,6 +142,11 @@ class StaffTarget extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class, 'user_id');
+    }
+
+    public function targetSection(): BelongsTo
+    {
+        return $this->belongsTo(Section::class, 'section_id');
     }
 
     public function creator(): BelongsTo
@@ -173,8 +217,8 @@ class StaffTarget extends Model
         return match ($this->metric) {
             'bills_logged' => (float) PropertyBill::query()->tap(fn ($q) => $within($q, 'date_logged'))->where('account_staff_id', $userId)->count(),
             'bills_processed' => (float) PropertyBill::query()->tap(fn ($q) => $within($q, 'date_logged'))->where('account_staff_id', $userId)->whereNotNull('document_number')->count(),
-            'payment_verifications' => (float) PaymentVerification::query()->tap(fn ($q) => $within($q, 'created_at'))->where('verified_by', $userId)->whereIn('verification_status', ['Verified', 'Confirmed'])->count(),
-            'records_amended' => (float) PaymentVerification::query()->tap(fn ($q) => $within($q, 'created_at'))->where('verified_by', $userId)->count(),
+            'payment_verifications' => (float) PaymentVerification::query()->tap(fn ($q) => $within($q, 'verified_at'))->where('verified_by', $userId)->where('verification_status', 'Confirmed')->count(),
+            'records_amended' => (float) BillAmendment::query()->tap(fn ($q) => $within($q, 'amended_at'))->where('amended_by', $userId)->count(),
             'data_quality_completed' => (float) DataQualityFlag::query()->tap(fn ($q) => $within($q, 'resolved_at'))->where('resolved_by', $userId)->count(),
             'bills_delivered' => (float) EnforcementVisit::query()->tap(fn ($q) => $within($q, 'visit_date'))->where('officer_id', $userId)->where('delivery_status', EnforcementVisit::DELIVERY_DELIVERED)->count(),
             'visits' => (float) EnforcementVisit::query()->tap(fn ($q) => $within($q, 'visit_date'))->where('officer_id', $userId)->count(),
@@ -185,9 +229,9 @@ class StaffTarget extends Model
             'completed_tasks' => (float) Task::query()->tap(fn ($q) => $within($q, 'completed_at'))->where('assigned_to', $userId)->whereIn('status', Task::COMPLETED_STATUSES)->count(),
             'valuations' => (float) Valuation::query()->tap(fn ($q) => $within($q, 'created_at'))->where('valuation_officer_id', $userId)->count(),
             'reassessments' => (float) Valuation::query()->tap(fn ($q) => $within($q, 'created_at'))->where('valuation_officer_id', $userId)->where('valuation_type', 'reassessment')->count(),
-            'valuation_corrections' => (float) Valuation::query()->tap(fn ($q) => $within($q, 'updated_at'))->where('valuation_officer_id', $userId)->where('status', 'Approved')->count(),
+            'valuation_corrections' => 0.0,
             'approved_valuations' => (float) Valuation::query()->tap(fn ($q) => $within($q, 'updated_at'))->where('valuation_officer_id', $userId)->where('status', 'Approved')->count(),
-            'collections_amount' => (float) PaymentVerification::query()->tap(fn ($q) => $within($q, 'created_at'))->where('verified_by', $userId)->whereIn('verification_status', ['Verified', 'Confirmed'])->sum('amount_claimed'),
+            'collections_amount' => (float) Payment::query()->tap(fn ($q) => $within($q, 'verified_at'))->where('verified_by', $userId)->sum('amount'),
             default => 0.0,
         };
     }
@@ -204,6 +248,36 @@ class StaffTarget extends Model
         }
 
         return ! $this->end_date || $today->lte($this->end_date->copy()->startOfDay());
+    }
+
+    public function isComputedMetric(): bool
+    {
+        return in_array($this->metric, self::COMPUTED_METRICS, true);
+    }
+
+    /**
+     * Section metrics supported for the given operational section code.
+     *
+     * @return array<int, string>
+     */
+    public static function sectionMetricsFor(?string $sectionCode): array
+    {
+        return self::SECTION_METRICS[$sectionCode] ?? [];
+    }
+
+    /**
+     * Every metric that section targets may use, in policy order.
+     *
+     * @return array<int, string>
+     */
+    public static function sectionMetricValues(): array
+    {
+        return array_values(array_unique(array_merge(...array_values(self::SECTION_METRICS))));
+    }
+
+    public static function supportsSectionMetric(?string $sectionCode, string $metric): bool
+    {
+        return in_array($metric, self::sectionMetricsFor($sectionCode), true);
     }
 
     public function approve(?User $by = null): void

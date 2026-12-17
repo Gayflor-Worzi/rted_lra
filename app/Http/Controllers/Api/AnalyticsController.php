@@ -10,14 +10,19 @@ use App\Models\PropertyBill;
 use App\Models\PropertyDiscovery;
 use App\Models\StaffTarget;
 use App\Models\Task;
+use App\Models\TaskEngagement;
 use App\Models\User;
 use App\Models\Valuation;
+use App\Services\AssignmentEligibilityService;
+use App\Services\BillScopeService;
+use App\Services\ReportPdfExporter;
+use App\Services\XlsxReportExporter;
 use App\Traits\SafeCsv;
-use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Consolidated dashboard analytics engine.
@@ -58,7 +63,7 @@ class AnalyticsController extends Controller
 
     private const GROUP_OPTIONS = [
         'tasks' => ['staff' => 'Staff', 'section' => 'Section', 'month' => 'Month', 'quarter' => 'Quarter', 'year' => 'Year', 'task_type' => 'Task type', 'task_status' => 'Status', 'enforcement_stage' => 'Enforcement stage', 'completion_status' => 'Completion', 'payment_status' => 'Bill payment status', 'property_classification' => 'Property classification'],
-        'bills' => ['staff' => 'Staff', 'section' => 'Section', 'month' => 'Month', 'quarter' => 'Quarter', 'year' => 'Year', 'property_classification' => 'Property classification', 'property_type' => 'Property type', 'payment_status' => 'Payment status', 'bill_status' => 'Case status', 'completion_status' => 'Completion'],
+        'bills' => ['staff' => 'Staff', 'section' => 'Section', 'district' => 'Tax district', 'month' => 'Month', 'quarter' => 'Quarter', 'year' => 'Year', 'property_classification' => 'Property classification', 'property_type' => 'Property type', 'payment_status' => 'Payment status', 'bill_status' => 'Case status', 'completion_status' => 'Completion'],
         'collections' => ['staff' => 'Staff', 'section' => 'Section', 'month' => 'Month', 'quarter' => 'Quarter', 'year' => 'Year', 'property_classification' => 'Property classification', 'property_type' => 'Property type'],
         'payments' => ['staff' => 'Staff', 'month' => 'Month', 'quarter' => 'Quarter', 'year' => 'Year', 'payment_status' => 'Verification status', 'match_status' => 'Match status'],
         'discoveries' => ['staff' => 'Staff', 'section' => 'Section', 'month' => 'Month', 'quarter' => 'Quarter', 'year' => 'Year', 'property_classification' => 'Property classification', 'property_type' => 'Property type', 'discovery_status' => 'Discovery status', 'decision_path' => 'Decision path', 'value_declaration_type' => 'Value declaration'],
@@ -69,7 +74,7 @@ class AnalyticsController extends Controller
 
     private const PIE_OPTIONS = [
         'tasks' => ['task_status' => 'Task status', 'enforcement_stage' => 'Enforcement stage', 'completion_status' => 'Completion', 'staff' => 'Staff', 'section' => 'Section', 'payment_status' => 'Bill payment status'],
-        'bills' => ['payment_status' => 'Payment status', 'bill_status' => 'Case status', 'property_classification' => 'Property classification', 'property_type' => 'Property type'],
+        'bills' => ['payment_status' => 'Payment status', 'bill_status' => 'Case status', 'district' => 'Tax district', 'property_classification' => 'Property classification', 'property_type' => 'Property type'],
         'collections' => ['property_classification' => 'Property classification', 'property_type' => 'Property type'],
         'payments' => ['payment_status' => 'Verification status', 'match_status' => 'Match status'],
         'discoveries' => ['discovery_status' => 'Discovery status', 'decision_path' => 'Decision path', 'property_classification' => 'Property classification', 'property_type' => 'Property type', 'value_declaration_type' => 'Value declaration'],
@@ -96,9 +101,9 @@ class AnalyticsController extends Controller
         'collections_amount' => 'Collections (amount)', 'custom' => 'Custom',
     ];
 
-    private const ENF_STAGE_TASKS = "(CASE WHEN status IN ('Logged','Awaiting Assignment','Assigned','Out for Delivery','Delivered') THEN 'Field / Delivery' WHEN status IN ('Payment Follow-up','Payment Claimed','Verification Pending','Payment Verification') THEN 'Payment Follow-up' WHEN status = '30-Day Warning' THEN '30-Day Reminder' WHEN status = '72-Hour Warning' THEN '72-Hour Demand' WHEN status IN ('Escalated','Outstanding','Payment Rejected') THEN 'Final / Escalated' WHEN status IN ('Resolved','Closed','Paid','Partially Paid') THEN 'Completed' ELSE status END)";
+    private const ENF_STAGE_TASKS = "(CASE WHEN status IN ('Logged','Awaiting Assignment','Assigned','Out for Delivery','Delivered') THEN 'Field / Delivery' WHEN status IN ('Payment Follow-up','Payment Claimed','Verification Pending','Payment Verification') THEN 'Payment Follow-up' WHEN status = '30-Day Warning' THEN '30-Day Reminder' WHEN status = '72-Hour Warning' THEN '72-Hour Demand' WHEN status IN ('Escalated','Referred to Legal','Outstanding','Payment Rejected') THEN 'Final / Escalated' WHEN status IN ('Resolved','Closed','Paid','Partially Paid') THEN 'Completed' ELSE status END)";
 
-    private const ENF_STAGE_BILLS = "(CASE WHEN case_status IN ('Logged','Awaiting Assignment','Assigned','Out for Delivery','Delivered') THEN 'Field / Delivery' WHEN case_status IN ('Payment Follow-up','Under Verification') THEN 'Payment Follow-up' WHEN case_status = '30-Day Warning' THEN '30-Day Reminder' WHEN case_status IN ('72-Hour Warning','Escalated') THEN '72-Hour Demand / Escalated' WHEN case_status IN ('Resolved','Closed') THEN 'Completed' ELSE case_status END)";
+    private const ENF_STAGE_BILLS = "(CASE WHEN case_status IN ('Logged','Awaiting Assignment','Assigned','Out for Delivery','Delivered') THEN 'Field / Delivery' WHEN case_status IN ('Payment Follow-up','Under Verification') THEN 'Payment Follow-up' WHEN case_status = '30-Day Warning' THEN '30-Day Reminder' WHEN case_status IN ('72-Hour Warning','Escalated','Referred to Legal') THEN '72-Hour Demand / Escalated' WHEN case_status IN ('Resolved','Closed') THEN 'Completed' ELSE case_status END)";
 
     public function summary(Request $request)
     {
@@ -120,43 +125,167 @@ class AnalyticsController extends Controller
      * calculation notes and page numbering — section 16 of the dashboard
      * integrity spec.
      */
-    public function export(Request $request)
+    public function export(Request $request, XlsxReportExporter $xlsx, ReportPdfExporter $pdf)
     {
         $user = $request->user();
         $metric = (string) $request->query('metric', 'tasks');
         $meta = self::METRICS[$metric] ?? null;
         abort_unless($meta, 422, 'Unknown analytics metric.');
         abort_unless($user->hasAnyPermission($meta['perms']), 403, 'Missing permission to view this metric.');
+        abort_unless($user->canPermission('reports.export'), 403, 'Missing permission: reports.export.');
         $this->authorizeMetricView($user, $metric);
 
         $format = $request->query('format', 'csv');
-        abort_unless(in_array($format, ['csv', 'pdf'], true), 422, 'format must be csv or pdf.');
+        abort_unless(in_array($format, ['csv', 'pdf', 'xlsx'], true), 422, 'format must be csv, pdf, or xlsx.');
 
-        $summary = $this->buildSummary($request, $metric, $user);
+        $summary = $this->buildSummary($request, $metric, $user, true);
         $label = 'RETD '.$summary['meta']['label'].' Dashboard';
 
-        $filename = 'retd_dashboard_'.$metric.'_'.date('Ymd_His').'.'.$format;
+        $period = $request->query('from') && $request->query('to')
+            ? $request->query('from').'_to_'.$request->query('to')
+            : ($request->query('range') ?: date('Y-m-d'));
+        $period = preg_replace('/[^A-Za-z0-9_-]/', '_', $period);
+        $filename = 'RETD_Analytics_'.$metric.'_Report_'.$period.'.'.$format;
 
         $filterContext = $this->exportFilterContext($request, $metric);
 
+        if ($format === 'xlsx') {
+            $summaryRows = [
+                ['Report', $label],
+                ['Generated by', $user->full_name ?? 'System'],
+                ['Scope', $summary['meta']['range']['start'].' → '.$summary['meta']['range']['end']],
+                ['Filters', $filterContext],
+                [],
+                ['KPI', 'Value'],
+            ];
+            foreach ($summary['kpis'] as $kpi) {
+                $summaryRows[] = [$kpi['label'], $kpi['value']];
+            }
+            if ($summary['comparison']) {
+                $summaryRows[] = [];
+                $summaryRows[] = [
+                    $summary['comparison']['label'],
+                    $summary['comparison']['range']['start'].' → '.$summary['comparison']['range']['end'],
+                ];
+                foreach ($summary['comparison']['kpis'] as $kpi) {
+                    $summaryRows[] = [$kpi['label'], $kpi['value']];
+                }
+            }
+
+            $distributionHeaders = ['Label'];
+            if ($summary['bar']['shape'] === 'grouped') {
+                $distributionHeaders = array_merge($distributionHeaders, array_column($summary['bar']['series'], 'label'));
+                $distributionRows = array_map(
+                    fn ($row) => array_merge([$row['label']], array_map(fn ($series) => $row[$series['key']] ?? 0, $summary['bar']['series'])),
+                    $summary['bar']['data'],
+                );
+            } else {
+                $distributionHeaders[] = $summary['bar']['metric_label'] ?? 'Count';
+                $distributionRows = array_map(fn ($row) => [$row['label'], $row['value']], $summary['bar']['data']);
+            }
+            $groupLabel = self::GROUP_OPTIONS[$metric][$summary['meta']['group_by']] ?? 'Category';
+            $pieLabel = self::PIE_OPTIONS[$metric][$summary['meta']['pie']] ?? 'Category';
+
+            return $xlsx->download($filename, [
+                ['name' => 'Summary', 'header_row' => 6, 'rows' => $summaryRows],
+                [
+                    'name' => 'Distribution',
+                    'rows' => array_merge([$distributionHeaders], $distributionRows),
+                    'chart' => [
+                        'title' => 'Distribution by '.$groupLabel,
+                        'category_column' => 0,
+                        'data_columns' => range(1, count($distributionHeaders) - 1),
+                    ],
+                ],
+                ['name' => 'Breakdown', 'rows' => array_merge(
+                    [['Label', 'Value']],
+                    array_map(fn ($row) => [$row['label'], $row['value']], $summary['pie']['data']),
+                ), 'chart' => [
+                    'title' => 'Breakdown by '.$pieLabel,
+                    'category_column' => 0,
+                    'data_columns' => [1],
+                ]],
+                ['name' => 'Details', 'rows' => array_merge(
+                    [$summary['records']['columns']],
+                    $summary['records']['rows'],
+                )],
+            ]);
+        }
+
         if ($format === 'csv') {
-            $csv = $this->toExportCsv($label, $summary, $user, $filterContext, $request);
+            $csv = $this->csvDocument(
+                $summary['records']['columns'],
+                $summary['records']['rows']
+            );
 
             return response($csv)
                 ->header('Content-Type', 'text/csv; charset=UTF-8')
                 ->header('Content-Disposition', "attachment; filename=\"{$filename}\"");
         }
 
-        $html = $this->toExportPdfHtml($label, $summary, $user, $filterContext, $request);
+        $sections = [];
+        if ($summary['comparison']) {
+            $previousKpis = collect($summary['comparison']['kpis'])->keyBy('key');
+            $comparisonRows = array_map(function (array $kpi) use ($previousKpis): array {
+                $previous = $previousKpis->get($kpi['key']);
+                $value = fn ($entry) => isset($entry['money']) && $entry['money']
+                    ? '$'.number_format((float) $entry['value'], 2)
+                    : ($entry['value'] ?? 'Unavailable');
 
-        return Pdf::setOption('isPhpEnabled', true)
-            ->loadHTML($html)
-            ->setPaper('a4', 'landscape')
-            ->download($filename);
+                return [
+                    $kpi['label'],
+                    $value($kpi),
+                    $previous ? $value($previous) : 'Unavailable',
+                ];
+            }, $summary['kpis']);
+            $sections[] = [
+                'title' => 'Period Comparison — '.$summary['comparison']['range']['start'].' to '.$summary['comparison']['range']['end'],
+                'headers' => ['Metric', 'Current Period', 'Previous Period'],
+                'rows' => $comparisonRows,
+            ];
+        }
+
+        $groupLabel = self::GROUP_OPTIONS[$metric][$summary['meta']['group_by']] ?? 'Category';
+        $pieLabel = self::PIE_OPTIONS[$metric][$summary['meta']['pie']] ?? 'Category';
+        $sections = array_merge($sections, [
+            [
+                'title' => 'Distribution — '.$groupLabel,
+                'headers' => $summary['bar']['shape'] === 'grouped'
+                    ? array_merge(['Category'], array_column($summary['bar']['series'], 'label'))
+                    : ['Category', $summary['bar']['metric_label'] ?? 'Count'],
+                'rows' => $summary['bar']['shape'] === 'grouped'
+                    ? array_map(fn ($row) => array_merge(
+                        [$row['label']],
+                        array_map(fn ($series) => $row[$series['key']] ?? 0, $summary['bar']['series'])
+                    ), $summary['bar']['data'])
+                    : array_map(fn ($row) => [$row['label'], $row['value']], $summary['bar']['data']),
+            ],
+            [
+                'title' => 'Breakdown — '.$pieLabel,
+                'headers' => ['Category', 'Count'],
+                'rows' => array_map(fn ($row) => [$row['label'], $row['value']], $summary['pie']['data']),
+            ],
+            [
+                'title' => 'Detailed Records',
+                'headers' => $summary['records']['columns'],
+                'rows' => $summary['records']['rows'],
+                'record_count' => $summary['records']['total'],
+            ],
+        ]);
+
+        return $pdf->download([
+            'title' => $label,
+            'description' => 'Analytics report',
+            'period' => $summary['meta']['range']['start'].' to '.$summary['meta']['range']['end'],
+            'filters' => $filterContext,
+            'prepared_by' => $user->full_name ?? 'System',
+            'kpis' => $summary['kpis'],
+            'sections' => $sections,
+        ], $filename, count($summary['records']['columns']) > 9 ? 'landscape' : 'portrait');
     }
 
     /** The analytics payload — shared by the JSON dashboard and its export. */
-    private function buildSummary(Request $request, string $metric, User $user): array
+    private function buildSummary(Request $request, string $metric, User $user, bool $forExport = false): array
     {
         $meta = self::METRICS[$metric];
 
@@ -182,7 +311,36 @@ class AnalyticsController extends Controller
         $bar = $this->buildBar($metric, $groupBy, (clone $query), $meta['date']);
         $pieData = $this->buildPie($metric, $pie, (clone $query), $meta['date']);
         $kpis = $this->buildKpis($metric, (clone $query));
-        $records = $this->buildRecords($metric, $request, (clone $query));
+        $records = $this->buildRecords($metric, $request, (clone $query), $forExport);
+        $comparison = null;
+        $comparisonMode = $request->validate([
+            'compare' => ['sometimes', 'in:previous'],
+        ])['compare'] ?? null;
+
+        if ($comparisonMode === 'previous') {
+            $periodDays = (int) $start->copy()->startOfDay()->diffInDays($end->copy()->startOfDay()) + 1;
+            $comparisonEnd = $start->copy()->startOfDay()->subDay()->endOfDay();
+            $comparisonStart = $comparisonEnd->copy()->startOfDay()->subDays($periodDays - 1);
+            $comparisonQuery = $this->baseQuery($metric, $user)
+                ->whereBetween($this->dateCol($metric), [$comparisonStart, $comparisonEnd]);
+
+            if ($staffId = $request->query('staff_id')) {
+                $this->filterOwner($metric, $comparisonQuery, (int) $staffId);
+            }
+            if ($section = $request->query('section')) {
+                $this->filterSection($metric, $comparisonQuery, $section);
+            }
+            $this->applyAttributeFilters($metric, $comparisonQuery, $request);
+
+            $comparison = [
+                'label' => 'Previous same-length period',
+                'range' => [
+                    'start' => $comparisonStart->toDateString(),
+                    'end' => $comparisonEnd->toDateString(),
+                ],
+                'kpis' => $this->buildKpis($metric, $comparisonQuery),
+            ];
+        }
 
         return [
             'meta' => [
@@ -200,6 +358,7 @@ class AnalyticsController extends Controller
                 'section_options' => $this->sectionOptions($user),
             ],
             'kpis' => $kpis,
+            'comparison' => $comparison,
             'bar' => $bar,
             'pie' => $pieData,
             'records' => $records,
@@ -213,10 +372,10 @@ class AnalyticsController extends Controller
     private function baseQuery(string $metric, User $user): Builder
     {
         return match ($metric) {
-            'tasks' => $this->scoped($user, Task::query(), 'assigned_to'),
+            'tasks' => $this->scopedTasks($user),
             'bills' => $this->scoped($user, PropertyBill::query(), 'account_staff_id'),
             'collections' => $this->scoped($user, Payment::query(), 'verified_by'),
-            'payments' => $this->scoped($user, PaymentVerification::query(), 'verified_by'),
+            'payments' => $this->scopedPaymentVerifications($user),
             'discoveries' => $this->scoped($user, PropertyDiscovery::query(), 'discovered_by'),
             'valuations' => $this->scoped($user, Valuation::query(), 'valuation_officer_id'),
             'visits' => $this->scoped($user, EnforcementVisit::query(), 'officer_id'),
@@ -227,6 +386,30 @@ class AnalyticsController extends Controller
     private function scoped(User $user, Builder $query, string $owner): Builder
     {
         $user->applyScope($query, $owner);
+
+        return $query;
+    }
+
+    private function scopedTasks(User $user): Builder
+    {
+        $query = $this->scoped($user, Task::query(), 'assigned_to');
+        $viewableTypes = AssignmentEligibilityService::viewableTypes($user);
+
+        if ($viewableTypes !== null) {
+            $query->whereIn('tasks.task_type', $viewableTypes);
+        }
+
+        return $query;
+    }
+
+    private function scopedPaymentVerifications(User $user): Builder
+    {
+        $query = PaymentVerification::query();
+        $billIds = BillScopeService::visibleBillIds($user);
+
+        if ($billIds !== null) {
+            $query->whereIn('bill_id', $billIds);
+        }
 
         return $query;
     }
@@ -533,6 +716,12 @@ class AnalyticsController extends Controller
             ], null];
         }
 
+        if ($metric === 'bills' && $dim === 'district') {
+            return ['COALESCE(ed.name, \'Unassigned / no district\')', [
+                fn (Builder $q) => $q->leftJoin('enforcement_districts as ed', 'ed.id', '=', 'property_bills.primary_tax_district_id'),
+            ], null];
+        }
+
         // temporal
         if ($dim === 'month') {
             return [$this->dateGroupExpr('month', "{$t}.{$dateCol}"), [], null];
@@ -607,7 +796,7 @@ class AnalyticsController extends Controller
             return [
                 ['key' => 'total', 'label' => 'Total (range)', 'value' => (clone $query)->count(), 'tone' => 'navy'],
                 ['key' => 'active', 'label' => 'Active', 'value' => (clone $query)->whereNotIn('status', Task::COMPLETED_STATUSES)->count(), 'tone' => 'blue'],
-                ['key' => 'overdue', 'label' => 'Overdue', 'value' => (clone $query)->whereNotIn('status', Task::COMPLETED_STATUSES)->whereNotNull('due_date')->whereDate('due_date', '<', now())->count(), 'tone' => 'red'],
+                ['key' => 'overdue', 'label' => 'Overdue', 'value' => (clone $query)->overdue()->count(), 'tone' => 'red'],
                 ['key' => 'escalated', 'label' => 'Escalated', 'value' => (clone $query)->where('status', 'Escalated')->count(), 'tone' => 'amber'],
                 ['key' => 'completed', 'label' => 'Completed (range)', 'value' => (clone $query)->whereIn('status', Task::COMPLETED_STATUSES)->count(), 'tone' => 'green'],
             ];
@@ -663,11 +852,23 @@ class AnalyticsController extends Controller
                 'delivery_status',
                 [...EnforcementVisit::DELIVERY_STATUSES, 'Returned to Office']
             );
+            $failedDeliveryVisits = fn () => (clone $query)->whereIn('delivery_status', [
+                EnforcementVisit::DELIVERY_RETURNED,
+                EnforcementVisit::DELIVERY_UNDELIVERED,
+                EnforcementVisit::DELIVERY_NOT_MAILABLE,
+                'Returned to Office',
+            ]);
+            $physicalVisits = fn () => (clone $query)->whereHas(
+                'engagement',
+                fn ($engagements) => $engagements->where('engagement_type', TaskEngagement::TYPE_PHYSICAL_VISIT),
+            );
 
             return [
+                ['key' => 'physical_visits', 'label' => 'Classified physical visits', 'value' => $physicalVisits()->count(), 'tone' => 'blue'],
                 ['key' => 'total', 'label' => 'Visits with delivery outcomes (range)', 'value' => $eligibleVisits()->count(), 'tone' => 'navy'],
                 ['key' => 'delivered', 'label' => 'Delivered', 'value' => (clone $query)->where('delivery_status', EnforcementVisit::DELIVERY_DELIVERED)->count(), 'tone' => 'green'],
                 ['key' => 'out_for_delivery', 'label' => 'Out for delivery', 'value' => (clone $query)->where('delivery_status', EnforcementVisit::DELIVERY_OUT_FOR_DELIVERY)->count(), 'tone' => 'amber'],
+                ['key' => 'delivery_attempts', 'label' => 'Unsuccessful delivery attempts', 'value' => $failedDeliveryVisits()->count(), 'tone' => 'red'],
                 ['key' => 'returned', 'label' => 'Returned', 'value' => (clone $query)->whereIn('delivery_status', [EnforcementVisit::DELIVERY_RETURNED, 'Returned to Office'])->count(), 'tone' => 'red'],
                 ['key' => 'undelivered', 'label' => 'Undelivered', 'value' => (clone $query)->where('delivery_status', EnforcementVisit::DELIVERY_UNDELIVERED)->count(), 'tone' => 'red'],
                 ['key' => 'not_mailable', 'label' => 'Not Mailable', 'value' => (clone $query)->where('delivery_status', EnforcementVisit::DELIVERY_NOT_MAILABLE)->count(), 'tone' => 'slate'],
@@ -689,7 +890,7 @@ class AnalyticsController extends Controller
     /*  Detailed record table */
     /* ------------------------------------------------------------------ */
 
-    private function buildRecords(string $metric, Request $request, Builder $query): array
+    private function buildRecords(string $metric, Request $request, Builder $query, bool $forExport = false): array
     {
         $this->applyRecordFilter($metric, $query, $request);
 
@@ -699,19 +900,21 @@ class AnalyticsController extends Controller
         $query->with($this->recordEagerLoads($metric));
 
         [$columns, $transform] = $this->recordShape($metric);
-        $rows = $query->orderByDesc('id')->paginate($perPage)->withQueryString();
+        $query->orderByDesc(self::TABLE[$metric].'.id');
+        $rows = $forExport ? $query->get() : $query->paginate($perPage)->withQueryString();
+        $models = $forExport ? $rows : $rows->getCollection();
 
         if ($metric === 'targets') {
-            $rows->getCollection()->each(fn (StaffTarget $t) => $t->setAttribute('achieved_value', $t->computeAchievedValue()));
+            $models->each(fn (StaffTarget $t) => $t->setAttribute('achieved_value', $t->computeAchievedValue()));
         }
 
         return [
             'columns' => $columns,
-            'rows' => $rows->getCollection()->map(fn ($row) => $transform($row))->values()->toArray(),
-            'total' => $rows->total(),
-            'per_page' => $rows->perPage(),
-            'current_page' => $rows->currentPage(),
-            'last_page' => $rows->lastPage(),
+            'rows' => $models->map(fn ($row) => $transform($row))->values()->toArray(),
+            'total' => $forExport ? $rows->count() : $rows->total(),
+            'per_page' => $forExport ? $rows->count() : $rows->perPage(),
+            'current_page' => $forExport ? 1 : $rows->currentPage(),
+            'last_page' => $forExport ? 1 : $rows->lastPage(),
         ];
     }
 
@@ -721,7 +924,7 @@ class AnalyticsController extends Controller
             'tasks' => ['bill', 'assignedTo'],
             'collections' => ['verifier'],
             'valuations' => ['valuationOfficer'],
-            'visits' => ['officer', 'bill'],
+            'visits' => ['officer', 'bill', 'engagement'],
             'targets' => ['user'],
             default => [],
         };
@@ -742,7 +945,7 @@ class AnalyticsController extends Controller
                     $t->completed_at?->toDateString() ?? '—',
                     $t->bill?->document_number ?? ($this->loadBillRef($t)),
                     $t->bill?->taxpayer_name ?? '—',
-                    $t->bill ? number_format((float) $t->bill->outstanding_balance, 2) : '—',
+                    $t->bill ? (float) $t->bill->outstanding_balance : '—',
                     $t->bill?->payment_status ?? '—',
                 ],
             ],
@@ -753,8 +956,8 @@ class AnalyticsController extends Controller
                     $b->property_id ?? '—',
                     $b->taxpayer_name,
                     $b->property_classification ?? '—',
-                    number_format((float) $b->total_tax_due, 2),
-                    number_format((float) $b->outstanding_balance, 2),
+                    (float) $b->total_tax_due,
+                    (float) $b->outstanding_balance,
                     $b->payment_status,
                     $b->case_status,
                     $b->date_logged?->toDateString() ?? '—',
@@ -764,7 +967,7 @@ class AnalyticsController extends Controller
                 ['Document #', 'Amount', 'Period', 'Receipt #', 'Verified by', 'Verified at'],
                 fn (Payment $p) => [
                     $p->document_number ?? '—',
-                    number_format((float) $p->amount, 2),
+                    (float) $p->amount,
                     $p->payment_period ?? '—',
                     $p->receipt_number ?? '—',
                     $p->relationLoaded('verifier') ? $p->verifier?->full_name ?? '—' : '—',
@@ -776,7 +979,7 @@ class AnalyticsController extends Controller
                 fn (PaymentVerification $v) => [
                     $v->document_number ?? '—',
                     $v->receipt_number ?? '—',
-                    number_format((float) $v->amount_claimed, 2),
+                    (float) $v->amount_claimed,
                     $v->match_status ?? 'Pending',
                     $v->verification_status,
                     $v->created_at?->toDateString() ?? '—',
@@ -800,18 +1003,19 @@ class AnalyticsController extends Controller
                     $v->valuation_reference,
                     $v->owner_name ?? '—',
                     $v->status,
-                    number_format((float) $v->total_property_value, 2),
-                    number_format((float) $v->total_tax_payable, 2),
+                    (float) $v->total_property_value,
+                    (float) $v->total_tax_payable,
                     $v->relationLoaded('valuationOfficer') ? $v->valuationOfficer?->full_name ?? '—' : '—',
                     $v->created_at?->toDateString() ?? '—',
                 ],
             ],
             'visits' => [
-                ['Visit ref', 'Document #', 'Visit date', 'Visit status', 'Delivery status', 'Officer'],
+                ['Visit ref', 'Document #', 'Visit date', 'Activity category', 'Visit status', 'Delivery status', 'Officer'],
                 fn (EnforcementVisit $v) => [
                     $v->visit_reference,
                     $v->document_number ?? '—',
                     $v->visit_date?->toDateString() ?? '—',
+                    data_get($v->engagement?->meta, 'activity_category') ?? 'Unclassified (historical)',
                     $v->visit_status ?? 'Scheduled',
                     $v->delivery_status ?? '—',
                     $v->relationLoaded('officer') ? $v->officer?->full_name ?? '—' : '—',
@@ -825,9 +1029,9 @@ class AnalyticsController extends Controller
                     self::TARGET_METRIC_LABELS[$t->metric] ?? $t->metric,
                     $t->period ?? '—',
                     $t->frequency ?? '—',
-                    number_format((float) $t->target_value, 2),
-                    number_format((float) $t->achieved_value, 2),
-                    $t->progressPercent().'%',
+                    (float) $t->target_value,
+                    (float) $t->achieved_value,
+                    $t->progressPercent(),
                 ],
             ],
         };
@@ -936,6 +1140,7 @@ class AnalyticsController extends Controller
         $parts = [];
         $labels = [
             'metric' => 'Metric', 'range' => 'Range', 'from' => 'From', 'to' => 'To',
+            'compare' => 'Comparison',
             'staff_id' => 'Staff', 'section' => 'Section',
             'property_id' => 'Property ID', 'tin' => 'TIN', 'document_number' => 'Document #',
             'property_classification' => 'Classification', 'property_type' => 'Type',
@@ -968,6 +1173,18 @@ class AnalyticsController extends Controller
         foreach ($summary['kpis'] as $k) {
             $value = isset($k['money']) && $k['money'] ? number_format((float) $k['value'], 2) : $k['value'];
             $this->writeCsvRow($out, [$k['label'], $value]);
+        }
+        if ($summary['comparison']) {
+            $this->writeCsvRow($out, []);
+            $this->writeCsvRow($out, [
+                $summary['comparison']['label'],
+                $summary['comparison']['range']['start'].' → '.$summary['comparison']['range']['end'],
+            ]);
+            $this->writeCsvRow($out, ['KPI', 'Value']);
+            foreach ($summary['comparison']['kpis'] as $k) {
+                $value = isset($k['money']) && $k['money'] ? number_format((float) $k['value'], 2) : $k['value'];
+                $this->writeCsvRow($out, [$k['label'], $value]);
+            }
         }
         $this->writeCsvRow($out, []);
         $this->writeCsvRow($out, ['Distribution — '.($summary['meta']['group_options'][$summary['meta']['group_by']] ?? $summary['meta']['group_by'])]);
@@ -1003,6 +1220,15 @@ class AnalyticsController extends Controller
 
             return '<div style="background:'.$bg.';border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;min-width:130px"><div style="font-size:10px;color:#475569">'.e($k['label']).'</div><div style="font-size:16px;font-weight:800;color:#0f172a">'.$value.'</div></div>';
         })->implode('');
+        $comparisonBlock = '';
+        if ($summary['comparison']) {
+            $comparisonRows = collect($summary['comparison']['kpis'])->map(function ($k) {
+                $value = isset($k['money']) && $k['money'] ? number_format((float) $k['value'], 2) : number_format((float) $k['value']);
+
+                return '<tr><td>'.e($k['label']).'</td><td style="text-align:right">'.$value.'</td></tr>';
+            })->implode('');
+            $comparisonBlock = '<div class="section-title">'.e($summary['comparison']['label']).' ('.$this->escape($summary['comparison']['range']['start']).' → '.$this->escape($summary['comparison']['range']['end']).')</div><table><tr><th>KPI</th><th>Value</th></tr>'.$comparisonRows.'</table>';
+        }
 
         $head = '<tr>'.collect($summary['records']['columns'])->map(fn ($h) => '<th>'.e($h).'</th>')->join('').'</tr>';
         $body = collect($summary['records']['rows'])->map(fn ($row) => '<tr>'.collect($row)->map(fn ($v) => '<td>'.e((string) (is_array($v) ? json_encode($v) : ($v ?? ''))).'</td>')->join('').'</tr>')->join('');
@@ -1027,6 +1253,7 @@ class AnalyticsController extends Controller
             <div class="meta">__META__</div>
             <div class="section-title">KPI Summary</div>
             <div class="kpis">__KPIS__</div>
+            __COMPARISON__
             <div class="section-title">Detail Records (__COUNT__ total)</div>
             <table>__HEAD____BODY__</table>
             <div class="section-title">Distribution — __GROUPLABEL__</div>
@@ -1046,6 +1273,7 @@ class AnalyticsController extends Controller
             '__TITLE__' => $this->escape($label),
             '__META__' => 'Generated '.$now.' by '.$this->escape($user->full_name ?? 'System').'<br>Scope: '.$range['start'].' → '.$range['end'].' · Filters: '.$this->escape($filterContext),
             '__KPIS__' => $kpiRow,
+            '__COMPARISON__' => $comparisonBlock,
             '__COUNT__' => $summary['records']['total'],
             '__HEAD__' => $head,
             '__BODY__' => $body,
@@ -1062,21 +1290,45 @@ class AnalyticsController extends Controller
 
     private function rangeBounds(Request $request): array
     {
-        $range = (string) $request->query('range', 'month');
-        $start = match ($range) {
-            'today' => today(),
-            'yesterday' => today()->subDay(),
-            'week' => now()->startOfWeek(),
-            'quarter' => now()->startOfQuarter(),
-            'year' => now()->startOfYear(),
-            'custom' => $request->query('from') ? now()->parse($request->query('from')) : now()->startOfMonth(),
-            default => now()->startOfMonth(),
-        };
-        if ($range === 'yesterday') {
-            $end = today()->subDay()->endOfDay();
-        } else {
-            $end = $request->query('to') ? now()->parse($request->query('to')) : now();
+        $validated = $request->validate([
+            'range' => ['sometimes', 'in:today,yesterday,last_7_days,last_30_days,week,month,quarter,previous_quarter,year,previous_year,custom'],
+            'from' => ['sometimes', 'nullable', 'date_format:Y-m-d'],
+            'to' => ['sometimes', 'nullable', 'date_format:Y-m-d'],
+        ]);
+        $range = (string) ($validated['range'] ?? 'month');
+        if (
+            $range === 'custom'
+            && ! empty($validated['from'])
+            && ! empty($validated['to'])
+            && $validated['from'] > $validated['to']
+        ) {
+            throw ValidationException::withMessages([
+                'to' => 'The end date must be on or after the start date.',
+            ]);
         }
+
+        $now = now();
+        $start = match ($range) {
+            'today' => $now->copy()->startOfDay(),
+            'yesterday' => $now->copy()->subDay()->startOfDay(),
+            'last_7_days' => $now->copy()->subDays(6)->startOfDay(),
+            'last_30_days' => $now->copy()->subDays(29)->startOfDay(),
+            'week' => $now->copy()->startOfWeek(),
+            'quarter' => $now->copy()->startOfQuarter(),
+            'previous_quarter' => $now->copy()->subQuarter()->startOfQuarter(),
+            'year' => $now->copy()->startOfYear(),
+            'previous_year' => $now->copy()->subYear()->startOfYear(),
+            'custom' => ! empty($validated['from']) ? $now->copy()->parse($validated['from']) : $now->copy()->startOfMonth(),
+            default => $now->copy()->startOfMonth(),
+        };
+        $end = match ($range) {
+            'today' => $now->copy()->endOfDay(),
+            'yesterday' => $now->copy()->subDay()->endOfDay(),
+            'previous_quarter' => $start->copy()->endOfQuarter(),
+            'previous_year' => $start->copy()->endOfYear(),
+            'custom' => ! empty($validated['to']) ? $now->copy()->parse($validated['to'])->endOfDay() : $now->copy()->endOfDay(),
+            default => $now->copy()->endOfDay(),
+        };
 
         return [$start, $end];
     }

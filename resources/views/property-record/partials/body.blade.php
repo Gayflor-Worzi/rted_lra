@@ -1,4 +1,4 @@
-﻿{{--
+{{--
     The Property Record itself: masthead, information area, record-specific
     sections, photographs, evidence register, workflow trail and attestation.
 
@@ -18,12 +18,23 @@
 {{-- ================= masthead ================= --}}
 <div class="masthead">
     <div class="masthead-left">
-        <div class="agency">{{ $agency ?? 'RETD' }}</div>
-        <div class="agency-sub">Ministry of Finance &amp; Revenue Authority &middot; Liberia</div>
+        @if (! empty($logo_data_uri ?? null))
+            <img class="agency-logo" src="{{ $logo_data_uri }}" alt="Liberia Revenue Authority">
+        @endif
+        <div class="agency">Liberia Revenue Authority</div>
+        <div class="agency-sub">Domestic Tax Department &middot; Real Estate Tax Division (RETD)</div>
     </div>
     <div class="masthead-right">
         <div class="doc-title">{{ $record['title'] }}</div>
-        <div class="doc-badge">COPY OF RECORD</div>
+        <div class="doc-badge">
+            @if (($record['record_type'] ?? '') === 'reassessment')
+                REASSESSMENT REPORT
+            @elseif (($record['record_type'] ?? '') === 'valuation_assessment')
+                COPY OF RECORD · PROPERTY VALUATION ASSESSMENT REPORT
+            @else
+                COPY OF RECORD
+            @endif
+        </div>
         <div class="doc-ref">
             {{ $identity['reference'] ?? 'Unnumbered' }}
             @if ($identity['status'])
@@ -144,6 +155,28 @@
                                 @endif
                             </td>
                         </tr>
+                        @if (array_key_exists('field_latitude', $gps))
+                        <tr>
+                            <td class="k">Field / taxpayer GPS</td>
+                            <td class="v">
+                                @if ($gps['field_latitude'] !== null && $gps['field_longitude'] !== null)
+                                    {{ number_format($gps['field_latitude'], 6) }}, {{ number_format($gps['field_longitude'], 6) }}
+                                @else
+                                    Not recorded
+                                @endif
+                            </td>
+                        </tr>
+                        <tr>
+                            <td class="k">Official certified GPS</td>
+                            <td class="v">
+                                @if ($gps['official_latitude'] !== null && $gps['official_longitude'] !== null)
+                                    {{ number_format($gps['official_latitude'], 6) }}, {{ number_format($gps['official_longitude'], 6) }}
+                                @else
+                                    Not recorded — field coordinates remain unverified
+                                @endif
+                            </td>
+                        </tr>
+                        @endif
                         <tr>
                             <td class="k">Datum / source</td>
                             <td class="v">{{ $gps['source'] ?? 'Not recorded' }}</td>

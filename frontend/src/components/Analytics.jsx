@@ -3,14 +3,19 @@ import { Link } from 'react-router-dom'
 import api, { unwrap, errMsg } from '../api'
 import { Card, Stat, Spinner, ErrorBox, Btn, Input, fmtMoney } from '../ui'
 import { useAuth } from '../auth'
-import { VBars, Donut } from '../charts'
+import { VBars, HBars, Donut } from '../charts'
+import SavedReportControls from './SavedReportControls'
 
 const RANGES = [
   { v: 'today', l: 'Today' },
+  { v: 'last_7_days', l: 'Last 7 days' },
+  { v: 'last_30_days', l: 'Last 30 days' },
   { v: 'week', l: 'Week' },
   { v: 'month', l: 'Month' },
-  { v: 'quarter', l: 'Quarter' },
-  { v: 'year', l: 'Year' },
+  { v: 'quarter', l: 'Current quarter' },
+  { v: 'previous_quarter', l: 'Previous quarter' },
+  { v: 'year', l: 'Current year' },
+  { v: 'previous_year', l: 'Previous year' },
   { v: 'custom', l: 'Custom…' },
 ]
 
@@ -57,8 +62,9 @@ function Sel({ value, onChange, options = [], placeholder, className = '' }) {
  * and a drill-down detail table. Charts are modeless: clicking a bar narrows the
  * detail table below. Backed by /dashboard/analytics.
  */
-export default function Analytics({ heading = 'Dashboard analytics', showExports = true }) {
+export default function Analytics({ heading = 'Dashboard analytics', showExports = true, showSavedViews = false }) {
   const { can } = useAuth()
+  const canExport = can('reports.export')
   const billLedger = LEDGER_PERMS.some((p) => can(p))
   const metricPermitted = (m) => {
     if (m === 'bills' && !billLedger) return false
@@ -68,8 +74,10 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
 
   const [metric, setMetric] = useState(initialMetric)
   const [groupBy, setGroupBy] = useState('')
+  const [chartType, setChartType] = useState('bars')
   const [pie, setPie] = useState('')
   const [range, setRange] = useState('month')
+  const [compare, setCompare] = useState(false)
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
   const [staffId, setStaffId] = useState('')
@@ -95,6 +103,7 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
     let alive = true
     setLoading(true)
     const params = { metric, range }
+    if (compare) params.compare = 'previous'
     if (groupBy) params.group_by = groupBy
     if (pie) params.pie = pie
     if (range === 'custom') { params.from = from || undefined; params.to = to || undefined }
@@ -123,13 +132,14 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
       .finally(() => { if (alive) setLoading(false) })
 
     return () => { alive = false }
-  }, [metric, groupBy, pie, range, from, to, staffId, section, propertyId, tin, docNum, classification, propertyType, taxPeriod, deliveryStatus, paymentStatus, drill, page, perPage])
+  }, [metric, groupBy, pie, range, from, to, staffId, section, propertyId, tin, docNum, classification, propertyType, taxPeriod, deliveryStatus, paymentStatus, drill, page, perPage, compare])
 
   const resetDrill = () => { setDrill(null); setPage(1) }
 
   const changeMetric = (m) => {
     setMetric(m)
     setGroupBy('')
+    setChartType('bars')
     setPie('')
     resetDrill()
   }
@@ -145,11 +155,12 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
   }
 
   // Export the exact dataset currently on screen (same filters, range and RBAC
-  // scope) as CSV or PDF. Drives Req #16: the exported report carries the applied
+  // scope) as CSV, PDF, or Excel. Drives Req #16: the exported report carries the applied
   // filter, generation time, generating user, KPI summary, detail records and page
   // numbering, and always matches the on-screen figures.
   const exportParams = () => {
     const params = { metric, format: 'csv', range }
+    if (compare) params.compare = 'previous'
     if (groupBy) params.group_by = groupBy
     if (pie) params.pie = pie
     if (range === 'custom') { params.from = from || undefined; params.to = to || undefined }
@@ -200,7 +211,7 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
             <div className="text-xs font-bold uppercase tracking-wide text-slate-500">{heading}</div>
             <div className="text-xs text-slate-400">As of {new Date(meta.as_of).toLocaleString()}</div>
           </div>
-          {showExports && (
+          {showExports && canExport && (
             <div className="flex items-center gap-2">
               <Btn tone="white" onClick={() => download('csv')} disabled={dl === 'csv' || loading}>
                 {dl === 'csv' ? 'Downloading.' : 'CSV'}
@@ -208,9 +219,56 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
               <Btn tone="navy" onClick={() => download('pdf')} disabled={dl === 'pdf' || loading}>
                 {dl === 'pdf' ? 'Downloading.' : 'A4 PDF'}
               </Btn>
+              <Btn tone="white" onClick={() => download('xlsx')} disabled={dl === 'xlsx' || loading}>
+                {dl === 'xlsx' ? 'Downloading.' : 'Excel'}
+              </Btn>
             </div>
           )}
         </div>
+      )}
+      {showSavedViews && meta && (
+        <SavedReportControls
+          key={`analytics-${metric}`}
+          reportType="analytics"
+          reportKey={metric}
+          configuration={{
+            range,
+            from,
+            to,
+            staffId,
+            section,
+            propertyId,
+            tin,
+            docNum,
+            classification,
+            propertyType,
+            taxPeriod,
+            deliveryStatus,
+            paymentStatus,
+            groupBy,
+            pie,
+            compare,
+          }}
+          onApply={(config) => {
+            setRange(config.range || 'month')
+            setFrom(config.from || '')
+            setTo(config.to || '')
+            setStaffId(config.staffId || '')
+            setSection(config.section || '')
+            setPropertyId(config.propertyId || '')
+            setTin(config.tin || '')
+            setDocNum(config.docNum || '')
+            setClassification(config.classification || '')
+            setPropertyType(config.propertyType || '')
+            setTaxPeriod(config.taxPeriod || '')
+            setDeliveryStatus(config.deliveryStatus || '')
+            setPaymentStatus(config.paymentStatus || '')
+            setGroupBy(config.groupBy || '')
+            setPie(config.pie || '')
+            setCompare(Boolean(config.compare))
+            resetDrill()
+          }}
+        />
       )}
       {err && <ErrorBox error={errMsg(err, 'Could not export.')} />}
 
@@ -225,6 +283,10 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
           <label className="text-xs text-slate-400 font-semibold">
             <span className="block mb-1">Period</span>
             <Sel className="w-full" value={range} onChange={changeFilter(setRange)} options={RANGES} />
+          </label>
+          <label className="flex items-center gap-2 self-end pb-2 text-xs font-semibold text-slate-500">
+            <input type="checkbox" checked={compare} onChange={(event) => changeFilter(setCompare)(event.target.checked)} />
+            Compare previous same-length period
           </label>
           {range === 'custom' && (
             <>
@@ -312,11 +374,36 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
         <>
           {/* KPI band — each card links to the underlying register for provenance
               (Req #21: KPI = query result = the records you can drill into). */}
+          {data.comparison && (
+            <p className="text-xs text-slate-500">
+              Comparing {data.meta.range.start}–{data.meta.range.end} with {data.comparison.range.start}–{data.comparison.range.end}. Charts and detail rows show the selected period.
+            </p>
+          )}
           <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
-            {data.kpis.map((k) => (
-              <Stat key={k.key} label={k.label} tone={k.tone}
-                value={k.money ? fmtMoney(k.value) : Number(k.value).toLocaleString()} />
-            ))}
+            {data.kpis.map((k) => {
+              const previous = data.comparison?.kpis.find((item) => item.key === k.key)
+              const currentValue = Number(k.value)
+              const previousValue = previous ? Number(previous.value) : null
+              const difference = previous ? currentValue - previousValue : null
+              const change = previous
+                ? (previousValue === 0
+                  ? (currentValue === 0 ? '0%' : 'New')
+                  : `${((difference / Math.abs(previousValue)) * 100).toFixed(1)}%`)
+                : null
+
+              return (
+                <div key={k.key}>
+                  <Stat label={k.label} tone={k.tone}
+                    value={k.money ? fmtMoney(k.value) : currentValue.toLocaleString()} />
+                  {previous && (
+                    <p className="mt-1 px-1 text-[11px] text-slate-500">
+                      Previous: {k.money ? fmtMoney(previous.value) : previousValue.toLocaleString()}
+                      {' · '}Change: {k.money ? fmtMoney(difference) : difference.toLocaleString()} ({change})
+                    </p>
+                  )}
+                </div>
+              )
+            })}
           </div>
           {meta.drill && (
             <div className="flex items-center justify-between text-xs text-slate-400 -mt-3">
@@ -328,8 +415,21 @@ export default function Analytics({ heading = 'Dashboard analytics', showExports
           {/* Bar + distribution pie (two interactive charts; stack on mobile) */}
           <div className="grid lg:grid-cols-5 gap-4">
             <Card title={meta.group_options[effectiveGroup]} className="lg:col-span-3"
-              right={meta.drill ? <Link to={meta.drill} className="text-sm text-brand-500 font-semibold">Open register →</Link> : null}>
-              {data.bar.shape === 'grouped' ? (
+              right={
+                <div className="flex items-center gap-3">
+                  {data.bar.shape !== 'grouped' && (
+                    <label className="flex items-center gap-2 text-xs font-semibold text-slate-500">
+                      Chart
+                      <Sel value={chartType} onChange={setChartType}
+                        options={[{ v: 'bars', l: 'Bars' }, { v: 'ranked', l: 'Ranked bars' }]} />
+                    </label>
+                  )}
+                  {meta.drill && <Link to={meta.drill} className="text-sm text-brand-500 font-semibold">Open register →</Link>}
+                </div>
+              }>
+              {data.bar.shape !== 'grouped' && chartType === 'ranked' ? (
+                <HBars data={data.bar.data} onClick={(item) => applyDrill(effectiveGroup, item)} />
+              ) : data.bar.shape === 'grouped' ? (
                 <VBars data={data.bar.data} series={data.bar.series} height={240} onClick={(item) => applyDrill(effectiveGroup, item)} />
               ) : (
                 <VBars data={data.bar.data} height={240}

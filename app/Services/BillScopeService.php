@@ -11,8 +11,7 @@ use App\Models\User;
  * by the bill register, the officer dashboard, and evidence/photo scoping so
  * every surface agrees on exactly the same record set.
  *
- * Returns null to mean "unrestricted" (System/Division scopes and the
- * Account Manager who spans the whole register); otherwise an array of
+ * Returns null to mean "unrestricted" (System/Division scopes); otherwise an array of
  * allowed PropertyBill ids.
  */
 class BillScopeService
@@ -55,7 +54,9 @@ class BillScopeService
             $q->where(function ($b) use ($user) {
                 $b->whereIn('assigned_enforcement_officer_id', function ($sub) use ($user) {
                     $sub->select('id')->from('users')->where('section_id', $user->section_id)->where('is_active', true);
-                })->orWhere('account_staff_id', $user->id)
+                })->orWhereIn('account_staff_id', function ($sub) use ($user) {
+                    $sub->select('id')->from('users')->where('section_id', $user->section_id);
+                })
                     ->orWhereIn('id', self::taskAssignedBillSub(function ($sub) use ($user) {
                         $sub->whereIn('assigned_to', function ($sub2) use ($user) {
                             $sub2->select('id')->from('users')->where('section_id', $user->section_id)->where('is_active', true);
@@ -100,17 +101,9 @@ class BillScopeService
             ->all();
     }
 
-    /** Custodians of the full bill register see every bill & record. */
+    /** Only System/Division scopes see the complete bill register. */
     public static function userSeesAllBills(User $user): bool
     {
-        if (in_array($user->scopeLevel(), ['system', 'division'], true)) {
-            return true;
-        }
-
-        // Account Manager spans the whole register as the records custodian.
-        // Account & Records Officers / Supervisors remain scoped to the bills
-        // they logged; a bill logged by another staff member is only reached
-        // through the targeted amendment lookup (Property ID + Tax Period).
-        return $user->hasRole('Account Manager');
+        return in_array($user->scopeLevel(), ['system', 'division'], true);
     }
 }

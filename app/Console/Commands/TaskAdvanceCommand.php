@@ -9,15 +9,14 @@ use App\Services\TaskWorkflowService;
 use Illuminate\Console\Command;
 
 /**
- * Auto-runs the date-gated workflow ladder over every bill-linked task and logs
- * the resulting engagement (reminder / demand / final enforcement / closure).
- * Schedule on cron; also callable by hand: php artisan tasks:advance.
+ * Evaluates date-gated bill workflow steps. Escalation actions require a
+ * manager-approved request and are not executed by this scheduled command.
  */
 class TaskAdvanceCommand extends Command
 {
     protected $signature = 'tasks:advance {--dry-run : Report eligibility without mutating}';
 
-    protected $description = 'Auto-advance bill-linked tasks through the workflow ladder';
+    protected $description = 'Evaluate due bill workflow steps without bypassing escalation approval';
 
     public function handle(TaskWorkflowService $workflow, EscalationService $escalation): int
     {
@@ -37,7 +36,7 @@ class TaskAdvanceCommand extends Command
 
                 if ($result['eligible_action']) {
                     $eligible++;
-                    $this->line("  [DRY-RUN] Bill {$bill->document_number}: {$result['eligible_action']} ({$result['reason']})");
+                    $this->line("  [DRY-RUN] Bill {$bill->document_number}: {$result['eligible_action']} requires an approved escalation request ({$result['reason']})");
                 }
             }
 
@@ -50,14 +49,14 @@ class TaskAdvanceCommand extends Command
                 ->filter(fn ($task) => $task->bill && ! $task->bill->delivery_date)
                 ->count();
 
-            $this->info("Dry-run complete. {$eligible} bill(s) eligible to advance; {$awaiting} awaiting delivery.");
+            $this->info("Dry-run complete. {$eligible} bill(s) eligible for escalation approval; {$awaiting} awaiting delivery. Scheduled processing will not execute escalation actions.");
 
             return self::SUCCESS;
         }
 
         $moved = $workflow->advanceDue();
 
-        $this->info("Workflow pass complete — {$moved} task(s) advanced.");
+        $this->info("Workflow pass complete — {$moved} task(s) advanced. Escalation actions require an approved request.");
 
         return self::SUCCESS;
     }

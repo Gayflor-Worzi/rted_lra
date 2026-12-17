@@ -94,10 +94,12 @@ export default function TasksScreen({ navigation }) {
     overdue: tasks?.filter((t) => t.deadline_status?.is_overdue).length || 0,
   }
 
-  const canLogVisit = can(user, 'tasks.complete') || can(user, 'enforcement.record_visit')
   const canClaimPayment = can(user, 'payments.claim')
   const row = ({ item }) => {
     const bill = item.property_bill
+    const canLogActivity = can(user, 'enforcement.record_visit')
+      && item.reference_type === 'property_bill'
+      && ['Bill Delivery', 'Payment Follow-up'].includes(item.task_type)
     return (
       <Card onPress={() => navigate(item)}>
         <View style={s.cardTop}>
@@ -144,9 +146,9 @@ export default function TasksScreen({ navigation }) {
         )}
 
         <View style={s.actions}>
-          {canLogVisit && (
+          {canLogActivity && (
             <TouchableOpacity style={s.visitBtn} onPress={() => openVisit(item)}>
-              <Text style={s.visitBtnText}>Log Visit</Text>
+              <Text style={s.visitBtnText}>Record Enforcement Activity</Text>
             </TouchableOpacity>
           )}
           {canClaimPayment && (

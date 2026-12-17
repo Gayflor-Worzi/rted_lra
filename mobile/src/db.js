@@ -14,6 +14,7 @@ import {
   markOutboxSynced,
   markOutboxFailed,
   deleteOutboxRow,
+  hasOutboxDependents,
   pruneOutbox,
 } from './outboxStore.mjs'
 import {
@@ -22,6 +23,7 @@ import {
   listDrafts as listStoredDrafts,
   saveDraft as saveStoredDraft,
 } from './offlineDraftStore.mjs'
+import { deleteModuleReadCaches } from './readCacheStore.mjs'
 
 let db = null
 let dbPromise = null
@@ -43,6 +45,7 @@ export const OFFLINE_CACHE_TTL_MS = {
   valuations: 7 * 24 * 60 * 60 * 1000,
   notices: 30 * 24 * 60 * 60 * 1000,
   gps: 7 * 24 * 60 * 60 * 1000,
+  evidence: 30 * 24 * 60 * 60 * 1000,
   organization: 7 * 24 * 60 * 60 * 1000,
 }
 
@@ -65,14 +68,25 @@ const OFFLINE_TASK_BILL_FIELDS = [
 ]
 const OFFLINE_TASK_DETAIL_BILL_FIELDS = [
   'id',
+  'bill_number',
   'document_number',
   'property_id',
   'source_reference',
+  'taxpayer_name',
   'tin',
   'tax_period',
   'property_address',
   'property_classification',
   'property_type',
+  'assessed_value',
+  'tax_amount',
+  'interest_charged',
+  'penalty_charged',
+  'total_tax_due',
+  'outstanding_balance',
+  'payment_status',
+  'case_status',
+  'approval_status',
   'delivery_status',
   'gps_coordinate',
   'gps_accuracy',
@@ -82,7 +96,13 @@ const OFFLINE_TASK_DETAIL_BILL_FIELDS = [
   'recipient_contact',
   'date_logged',
   'delivery_date',
+  'thirty_day_notice_date',
+  'final_notice_date',
+  'escalation_stage',
+  'escalation_override_reason',
   'remarks',
+  'account_staff',
+  'enforcement_officer',
 ]
 
 // Serialize ALL statements through one promise chain. expo-sqlite's promise API
@@ -324,6 +344,27 @@ export function getDb() {
           updated_at TEXT NOT NULL,
           PRIMARY KEY (owner_user_id, draft_key)
         );
+
+        CREATE TABLE IF NOT EXISTS offline_evidence_files (
+          user_id TEXT NOT NULL,
+          source_type TEXT NOT NULL,
+          evidence_id TEXT NOT NULL,
+          local_uri TEXT NOT NULL,
+          server_checksum TEXT,
+          local_checksum TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          encrypted_size_bytes INTEGER,
+          parent_record_type TEXT,
+          parent_record_id TEXT,
+          original_name TEXT,
+          category TEXT,
+          uploaded_at TEXT,
+          download_status TEXT NOT NULL DEFAULT 'downloaded',
+          server_updated_at TEXT,
+          downloaded_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, source_type, evidence_id)
+        );
       `)
 
       // v1 → v2: pre-existing DBs keep the old narrower outbox table, so add the
@@ -336,6 +377,21 @@ export function getDb() {
         }
       }
       await migrateOutboxOwnership(d)
+      const evidenceCols = await d.getAllAsync("PRAGMA table_info('offline_evidence_files')")
+      const hasEvidenceColumn = (name) => evidenceCols.some((column) => column.name === name)
+      for (const [name, declaration] of [
+        ['parent_record_type', 'TEXT'],
+        ['parent_record_id', 'TEXT'],
+        ['original_name', 'TEXT'],
+        ['category', 'TEXT'],
+        ['uploaded_at', 'TEXT'],
+        ['encrypted_size_bytes', 'INTEGER'],
+        ["download_status", "TEXT NOT NULL DEFAULT 'downloaded'"],
+      ]) {
+        if (!hasEvidenceColumn(name)) {
+          await d.execAsync(`ALTER TABLE offline_evidence_files ADD COLUMN ${name} ${declaration}`)
+        }
+      }
 
       await d.runAsync('DELETE FROM cached_tasks')
       if (Platform.OS !== 'web') {
@@ -472,6 +528,10 @@ export async function outboxDelete(id, userId) {
   return enqueueDb((d) => deleteOutboxRow(d, id, userId))
 }
 
+export async function outboxHasDependents(id, userId) {
+  return enqueueDb((d) => hasOutboxDependents(d, id, userId))
+}
+
 /** Drop successfully-synced rows older than `days`; unsynchronized work is never pruned. */
 export async function outboxPruneSynced(userId, days = 30) {
   return enqueueDb((d) => pruneOutbox(d, userId, days))
@@ -508,6 +568,93 @@ export async function clearReadCache(userId) {
     : d.runAsync('DELETE FROM read_cache WHERE user_id = ?', String(userId)))
 }
 
+export async function getOfflineEvidenceFile(userId, sourceType, evidenceId) {
+  if (userId == null) throw new Error('Reading offline evidence requires an authenticated user.')
+  return enqueueDb((d) => d.getFirstAsync(
+    `SELECT local_uri, server_checksum, local_checksum, mime_type, size_bytes, encrypted_size_bytes,
+            parent_record_type, parent_record_id, original_name, category, uploaded_at,
+            download_status, server_updated_at, downloaded_at
+     FROM offline_evidence_files WHERE user_id = ? AND source_type = ? AND evidence_id = ?`,
+    String(userId),
+    String(sourceType),
+    String(evidenceId),
+  ))
+}
+
+export async function getOfflineEvidenceFileStats(userId) {
+  if (userId == null) throw new Error('Reading offline evidence statistics requires an authenticated user.')
+  return enqueueDb((d) => d.getFirstAsync(
+    `SELECT COUNT(*) AS stored_files, COALESCE(SUM(COALESCE(encrypted_size_bytes, size_bytes)), 0) AS storage_bytes
+     FROM offline_evidence_files WHERE user_id = ?`,
+    String(userId),
+  ))
+}
+
+export async function saveOfflineEvidenceFile(userId, sourceType, evidenceId, file) {
+  if (userId == null) throw new Error('Saving offline evidence requires an authenticated user.')
+  return enqueueDb((d) => d.runAsync(
+    `INSERT OR REPLACE INTO offline_evidence_files
+     (user_id, source_type, evidence_id, local_uri, server_checksum, local_checksum, mime_type, size_bytes,
+      encrypted_size_bytes,
+      parent_record_type, parent_record_id, original_name, category, uploaded_at, download_status, server_updated_at, downloaded_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    String(userId),
+    String(sourceType),
+    String(evidenceId),
+    file.local_uri,
+    file.server_checksum || null,
+    file.local_checksum,
+    file.mime_type,
+    file.size_bytes,
+    file.encrypted_size_bytes || null,
+    file.parent_record_type || null,
+    file.parent_record_id == null ? null : String(file.parent_record_id),
+    file.original_name || null,
+    file.category || null,
+    file.uploaded_at || null,
+    file.download_status || 'downloaded',
+    file.server_updated_at || null,
+    file.downloaded_at,
+  ))
+}
+
+export async function listOfflineEvidenceFiles(userId) {
+  if (userId == null) throw new Error('Listing offline evidence requires an authenticated user.')
+  return enqueueDb((d) => d.getAllAsync(
+    'SELECT source_type, evidence_id, local_uri FROM offline_evidence_files WHERE user_id = ?',
+    String(userId),
+  ))
+}
+
+export async function deleteOfflineEvidenceFiles(userId, keys) {
+  if (userId == null) throw new Error('Reconciling offline evidence requires an authenticated user.')
+  if (!Array.isArray(keys) || keys.some((key) => !key || typeof key.source_type !== 'string' || typeof key.evidence_id !== 'string')) {
+    throw new Error('Offline evidence cleanup keys are invalid.')
+  }
+  return enqueueDb(async (d) => {
+    await d.withTransactionAsync(async () => {
+      for (const key of keys) {
+        await d.runAsync(
+          'DELETE FROM offline_evidence_files WHERE user_id = ? AND source_type = ? AND evidence_id = ?',
+          String(userId),
+          key.source_type,
+          key.evidence_id,
+        )
+      }
+    })
+  })
+}
+
+export async function deleteOfflineEvidenceFile(userId, sourceType, evidenceId) {
+  if (userId == null) throw new Error('Deleting offline evidence requires an authenticated user.')
+  return enqueueDb((d) => d.runAsync(
+    'DELETE FROM offline_evidence_files WHERE user_id = ? AND source_type = ? AND evidence_id = ?',
+    String(userId),
+    String(sourceType),
+    String(evidenceId),
+  ))
+}
+
 export async function deleteReadCache(module, cacheKey, userId) {
   if (!OFFLINE_CACHE_MODULES.has(module)) throw new Error(`Offline cache module is not approved: ${module}`)
   return enqueueDb((d) => d.runAsync(
@@ -518,20 +665,69 @@ export async function deleteReadCache(module, cacheKey, userId) {
   ))
 }
 
+export async function deleteReadCaches(module, userId) {
+  if (!OFFLINE_CACHE_MODULES.has(module)) throw new Error(`Offline cache module is not approved: ${module}`)
+  return enqueueDb((d) => deleteModuleReadCaches(d, module, userId))
+}
+
 export async function writeReadCache(module, cacheKey, userId, payload, syncedAt = new Date().toISOString()) {
   if (!OFFLINE_CACHE_MODULES.has(module)) throw new Error(`Offline cache module is not approved: ${module}`)
   if (module === 'notices' && Array.isArray(payload) && payload.some((item) => String(item?.type || '').toLowerCase().includes('payment'))) {
     throw new Error('Payment notices must not be persisted in offline read storage.')
   }
+  if (module === 'valuations' && Array.isArray(payload)) {
+    payload = payload.map((record) => ({
+      ...record,
+      evidence_photos: Array.isArray(record?.evidence_photos)
+        ? record.evidence_photos.map((photo) => {
+          const safePhoto = { ...photo }
+          delete safePhoto.file_path
+          return safePhoto
+        })
+        : record?.evidence_photos,
+    }))
+  }
   if (module === 'tasks' && Array.isArray(payload)) {
     payload = payload.map((task) => {
       const safeTask = { ...(task || {}) }
       delete safeTask.assigned_by
-      if (!safeTask.property_bill) return safeTask
-      const bill = Object.fromEntries(OFFLINE_TASK_BILL_FIELDS
-        .filter((field) => Object.prototype.hasOwnProperty.call(safeTask.property_bill, field))
-        .map((field) => [field, safeTask.property_bill[field]]))
-      safeTask.property_bill = bill
+      delete safeTask.payments
+      delete safeTask.verifications
+      if (Array.isArray(safeTask.evidence)) {
+        safeTask.evidence = safeTask.evidence.map((evidence) => {
+          const safeEvidence = { ...evidence }
+          delete safeEvidence.file_path
+          return safeEvidence
+        })
+      }
+      for (const field of ['bill', 'property_bill']) {
+        if (!safeTask[field]) continue
+        safeTask[field] = Object.fromEntries(OFFLINE_TASK_BILL_FIELDS
+          .filter((key) => Object.prototype.hasOwnProperty.call(safeTask[field], key))
+          .map((key) => [key, safeTask[field][key]]))
+      }
+      return safeTask
+    })
+  }
+  if (module === 'task_detail' && Array.isArray(payload)) {
+    payload = payload.map((task) => {
+      const safeTask = { ...(task || {}) }
+      delete safeTask.assigned_by
+      delete safeTask.payments
+      delete safeTask.verifications
+      if (Array.isArray(safeTask.evidence)) {
+        safeTask.evidence = safeTask.evidence.map((evidence) => {
+          const safeEvidence = { ...evidence }
+          delete safeEvidence.file_path
+          return safeEvidence
+        })
+      }
+      for (const field of ['bill', 'property_bill']) {
+        if (!safeTask[field]) continue
+        safeTask[field] = Object.fromEntries(OFFLINE_TASK_DETAIL_BILL_FIELDS
+          .filter((key) => Object.prototype.hasOwnProperty.call(safeTask[field], key))
+          .map((key) => [key, safeTask[field][key]]))
+      }
       return safeTask
     })
   }
@@ -555,6 +751,92 @@ export async function writeReadCache(module, cacheKey, userId, payload, syncedAt
     JSON.stringify(payload),
     syncedAt,
   ))
+}
+
+export async function persistWorkspaceSync(userId, modules, cursor, lastSuccess, status) {
+  const safeModules = Object.entries(modules).map(([module, payload]) => {
+    if (!OFFLINE_CACHE_MODULES.has(module)) throw new Error(`Offline cache module is not approved: ${module}`)
+    if (module === 'notices' && Array.isArray(payload) && payload.some((item) => String(item?.type || '').toLowerCase().includes('payment'))) {
+      throw new Error('Payment notices must not be persisted in offline read storage.')
+    }
+    if (module === 'valuations' && Array.isArray(payload)) {
+      payload = payload.map((record) => ({
+        ...record,
+        evidence_photos: Array.isArray(record?.evidence_photos)
+          ? record.evidence_photos.map((photo) => {
+            const safePhoto = { ...photo }
+            delete safePhoto.file_path
+            return safePhoto
+          })
+          : record?.evidence_photos,
+      }))
+    }
+    if (module === 'task_detail' && Array.isArray(payload)) {
+      payload = payload.map((task) => {
+        const safeTask = { ...(task || {}) }
+        delete safeTask.assigned_by
+        delete safeTask.payments
+        delete safeTask.verifications
+        if (Array.isArray(safeTask.evidence)) {
+          safeTask.evidence = safeTask.evidence.map((evidence) => {
+            const safeEvidence = { ...evidence }
+            delete safeEvidence.file_path
+            return safeEvidence
+          })
+        }
+        for (const field of ['bill', 'property_bill']) {
+          if (!safeTask[field]) continue
+          safeTask[field] = Object.fromEntries(OFFLINE_TASK_DETAIL_BILL_FIELDS
+            .filter((key) => Object.prototype.hasOwnProperty.call(safeTask[field], key))
+            .map((key) => [key, safeTask[field][key]]))
+        }
+        return safeTask
+      })
+    }
+    if (module === 'tasks' && Array.isArray(payload)) {
+      payload = payload.map((task) => {
+        const safeTask = { ...(task || {}) }
+        delete safeTask.assigned_by
+        delete safeTask.payments
+        delete safeTask.verifications
+        if (Array.isArray(safeTask.evidence)) {
+          safeTask.evidence = safeTask.evidence.map((evidence) => {
+            const safeEvidence = { ...evidence }
+            delete safeEvidence.file_path
+            return safeEvidence
+          })
+        }
+        for (const field of ['bill', 'property_bill']) {
+          if (!safeTask[field]) continue
+          safeTask[field] = Object.fromEntries(OFFLINE_TASK_BILL_FIELDS
+            .filter((key) => Object.prototype.hasOwnProperty.call(safeTask[field], key))
+            .map((key) => [key, safeTask[field][key]]))
+        }
+        return safeTask
+      })
+    }
+    return [module, JSON.stringify(payload)]
+  })
+
+  return enqueueDb(async (d) => d.withTransactionAsync(async () => {
+    await d.runAsync(
+      "DELETE FROM read_cache WHERE user_id = ? AND cache_key <> 'workspace' AND module IN ('tasks', 'task_detail', 'discoveries', 'valuations', 'visits', 'bills', 'gps', 'notices', 'evidence')",
+      String(userId),
+    )
+    for (const [module, payload] of safeModules) {
+      await d.runAsync(
+        'INSERT OR REPLACE INTO read_cache (module, cache_key, user_id, payload, synced_at) VALUES (?, ?, ?, ?, ?)',
+        module,
+        'workspace',
+        String(userId),
+        payload,
+        cursor,
+      )
+    }
+    await d.runAsync('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)', `workspace_cursor:${userId}`, cursor)
+    await d.runAsync('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)', `workspace_last_success:${userId}`, lastSuccess)
+    await d.runAsync('INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)', `workspace_status:${userId}`, JSON.stringify(status))
+  }))
 }
 
 export async function readReadCache(module, cacheKey, userId) {

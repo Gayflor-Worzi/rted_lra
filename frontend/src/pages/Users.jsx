@@ -4,7 +4,7 @@ import { Spinner, ErrorBox, PageTitle, Card, Btn, Input, Badge } from '../ui'
 import { useAuth } from '../auth'
 
 export default function Users() {
-  const { can } = useAuth()
+  const { can, user } = useAuth()
   const [rows, setRows] = useState(null)
   const [sections, setSections] = useState([])
   const [assignableRoles, setAssignableRoles] = useState([])
@@ -155,6 +155,7 @@ export default function Users() {
       </Card>
 
       {editFor && <EditForm user={editFor} sections={sections} roles={assignableRoles}
+        canSetTemporaryPassword={user?.role === 'System Administrator' && Number(editFor.id) !== Number(user.id)}
         onClose={() => setEditFor(null)}
         onDone={(msg) => { setEditFor(null); setFlash(msg); setTimeout(() => setFlash(''), 3000); loadUsers() }} />}
 
@@ -215,9 +216,10 @@ function L({ label, children }) {
   return <div><label className="block text-xs font-semibold text-slate-600 mb-1.5">{label}</label>{children}</div>
 }
 
-function EditForm({ user, sections, roles, onClose, onDone }) {
+function EditForm({ user, sections, roles, canSetTemporaryPassword, onClose, onDone }) {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
+  const [showTemporaryPassword, setShowTemporaryPassword] = useState(false)
   const [supervisors, supervisorsErr] = useSupervisors()
   const [form, setForm] = useState({
     full_name: user.full_name || '',
@@ -227,7 +229,7 @@ function EditForm({ user, sections, roles, onClose, onDone }) {
     section_id: user.section_id || '',
     role_id: user.role_id || '',
     supervisor_id: user.supervisor_id || '',
-    password: '',
+    temporary_password: '',
   })
   const set = (k) => (e) => setForm({ ...form, [k]: e.target.value })
 
@@ -243,10 +245,15 @@ function EditForm({ user, sections, roles, onClose, onDone }) {
       role_id: form.role_id,
       supervisor_id: form.supervisor_id,
     }
-    if (form.password) payload.password = form.password
+    if (canSetTemporaryPassword && form.temporary_password) {
+      payload.temporary_password = form.temporary_password
+    }
     try {
       await api.put(`/users/${user.id}`, payload)
-      onDone('Account details updated.')
+      setForm((current) => ({ ...current, temporary_password: '' }))
+      onDone(form.temporary_password
+        ? 'Account details updated. The temporary password is assigned and must be changed at next login.'
+        : 'Account details updated.')
     } catch (ex) { setErr(errMsg(ex)) }
     setBusy(false)
   }
@@ -267,7 +274,6 @@ function EditForm({ user, sections, roles, onClose, onDone }) {
           <L label="Email"><Input className="w-full" type="email" value={form.email} onChange={set('email')} required /></L>
           <L label="Phone / contact"><Input className="w-full" value={form.phone} onChange={set('phone')} placeholder="e.g. +231 777 000 000" /></L>
           <L label="Staff ID"><Input className="w-full" value={form.staff_id} onChange={set('staff_id')} /></L>
-          <L label="New password (leave blank to keep current)"><Input className="w-full" type="password" value={form.password} onChange={set('password')} minLength={8} placeholder="••••••••" autoComplete="new-password" /></L>
           <L label="Section"><select className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white" value={form.section_id} onChange={set('section_id')} required>
             <option value="">Select section…</option>
             {sections.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
@@ -281,6 +287,30 @@ function EditForm({ user, sections, roles, onClose, onDone }) {
             {supervisors.map((s) => <option key={s.id} value={s.id}>{s.full_name} — {s.role} ({s.section})</option>)}
           </select>
           {supervisorsErr && <div className="mt-1 text-xs text-amber-600">Could not load supervisor list: {supervisorsErr}</div>}</L>
+          {canSetTemporaryPassword && (
+            <L label="Temporary Password">
+              <Input
+                className="w-full"
+                type={showTemporaryPassword ? 'text' : 'password'}
+                value={form.temporary_password}
+                onChange={set('temporary_password')}
+                placeholder="Enter temporary password"
+                autoComplete="new-password"
+                minLength={8}
+              />
+              <p className="mt-1 text-xs leading-5 text-slate-500">
+                Optional. Enter a temporary password for this staff member. They will be required to create a new password at their next login.
+              </p>
+              <button
+                type="button"
+                className="mt-1 text-xs font-medium text-slate-600 hover:text-slate-800"
+                onClick={() => setShowTemporaryPassword((visible) => !visible)}
+                aria-pressed={showTemporaryPassword}
+              >
+                {showTemporaryPassword ? 'Hide password' : 'Show password'}
+              </button>
+            </L>
+          )}
           <div className="sm:col-span-2 flex items-center gap-3">
             <Btn type="submit" disabled={busy} className="px-6">{busy ? 'Saving…' : 'Save changes'}</Btn>
             <Btn tone="white" type="button" onClick={onClose}>Cancel</Btn>

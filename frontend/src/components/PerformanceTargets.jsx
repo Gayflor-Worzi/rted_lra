@@ -32,12 +32,12 @@ const fmtTargetDate = (d) => {
 }
 
 const pctOf = (t) => {
+  if (t?.calculation_status === 'unsupported' || t?.completion_rate == null) return null
   const n = Number(t?.completion_rate)
-  return Number.isFinite(n) ? n : 0
+  return Number.isFinite(n) ? n : null
 }
 
-// Overall progress is calculated server-side (weighted Σachieved / Σtarget) so
-// web and mobile can never disagree; `null` means a zero combined target.
+// Progress is calculated server-side so web and mobile use the same result.
 const fmtPct = (v) => {
   if (v === null || v === undefined || v === '') return 'N/A'
   const n = Number(v)
@@ -78,6 +78,8 @@ export default function PerformanceTargets({ performance = null, className = '' 
   // Weighted aggregate supplied by the same payload as `targets`; it is absent
   // only for older cached responses, in which case no summary is shown.
   const overall = perf?.overall || null
+  const metricGroups = Array.isArray(overall?.metric_groups) ? overall.metric_groups : []
+  const showMetricGroups = metricGroups.length > 1
   const overallPct = fmtPct(overall?.completion_rate)
   const overallDisplay = overallPct === 'N/A' ? 'N/A' : `${overallPct}%`
   const overallWidth = Math.min(Math.max(Number(overall?.completion_rate) || 0, 0), 100)
@@ -106,7 +108,7 @@ export default function PerformanceTargets({ performance = null, className = '' 
         <p className="text-sm text-slate-500">No approved performance targets for your account yet.</p>
       ) : (
         <div className="space-y-4">
-          {overall && (
+          {overall && !showMetricGroups && (
             <div className="rounded-xl border border-brand-600 bg-brand-500 p-4">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -114,25 +116,27 @@ export default function PerformanceTargets({ performance = null, className = '' 
                     Overall Performance
                   </div>
                   <div className="text-sm font-semibold text-white mt-1">
-                    Achieved <b className="font-extrabold text-white">{fmtTargetNum(overall.achieved_value)}</b>
-                    {' of '}
-                    <b className="font-extrabold text-white">{fmtTargetNum(overall.target_value)}</b>
-                    {' — '}
-                    <span className="font-bold">{overallPct === 'N/A' ? 'N/A overall progress' : `${overallPct}% overall progress`}</span>
+                    {overall.calculation_status === 'unsupported'
+                      ? 'Achievement calculation is unavailable for this metric.'
+                      : <>Achieved <b className="font-extrabold text-white">{fmtTargetNum(overall.achieved_value)}</b>
+                        {' of '}
+                        <b className="font-extrabold text-white">{fmtTargetNum(overall.target_value)}</b>
+                        {' — '}
+                        <span className="font-bold">{overallPct === 'N/A' ? 'N/A progress' : `${overallPct}% progress`}</span></>}
                   </div>
                 </div>
                 <div className="text-right shrink-0">
                   <div className="text-3xl font-extrabold text-white leading-none">{overallDisplay}</div>
-                  <div className="text-[11px] font-semibold text-white mt-1">overall</div>
+                  <div className="text-[11px] font-semibold text-white mt-1">{metricGroups[0]?.metric_label || 'overall'}</div>
                 </div>
               </div>
 
-              <div className="mt-3 h-2.5 rounded-full bg-white/35 overflow-hidden">
+              {overall.completion_rate != null && <div className="mt-3 h-2.5 rounded-full bg-white/35 overflow-hidden">
                 <div
                   className="h-full rounded-full bg-white"
                   style={{ width: `${overallWidth}%` }}
                 />
-              </div>
+              </div>}
 
               <div className="grid grid-cols-3 gap-2 mt-3">
                 <div className="rounded-lg border border-white/25 bg-[#151B54] px-2 py-2 text-center">
@@ -149,6 +153,37 @@ export default function PerformanceTargets({ performance = null, className = '' 
                 </div>
               </div>
             </div>
+          )}
+
+          {showMetricGroups && (
+            <section className="space-y-3">
+              <h3 className="text-sm font-extrabold text-slate-700">Performance by metric</h3>
+              <div className="grid gap-3 md:grid-cols-2">
+                {metricGroups.map((group) => (
+                  <article key={`${group.metric}-${group.measurement_unit || ''}`} className="rounded-xl border border-brand-200 bg-brand-500 p-4 text-white">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h4 className="font-extrabold">{group.metric_label || targetMetricLabel(group.metric)}</h4>
+                        <p className="text-xs text-indigo-100">
+                          {group.measurement_unit || 'Unspecified unit'} · {group.targets_count} target(s)
+                        </p>
+                      </div>
+                      <strong>{group.achievement_percent == null ? 'N/A' : `${fmtPct(group.achievement_percent)}%`}</strong>
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
+                      <div><span className="block text-[10px] uppercase text-indigo-100">Target</span>{fmtTargetNum(group.target_value)}</div>
+                      <div><span className="block text-[10px] uppercase text-indigo-100">Verified achievement</span>{group.achieved_value == null ? 'Not calculated' : fmtTargetNum(group.achieved_value)}</div>
+                    </div>
+                    <p className="mt-2 text-[11px] text-indigo-100">
+                      {group.calculation_status === 'calculated' ? 'Calculation verified' : 'Calculation unavailable'}
+                    </p>
+                    {group.achievement_percent != null && <div className="mt-2 h-2 rounded-full bg-white/35">
+                      <div className="h-full rounded-full bg-white" style={{ width: `${Math.min(Math.max(group.achievement_percent, 0), 100)}%` }} />
+                    </div>}
+                  </article>
+                ))}
+              </div>
+            </section>
           )}
 
           {targets.map((t) => {
@@ -173,19 +208,21 @@ export default function PerformanceTargets({ performance = null, className = '' 
 
                 <div className="flex items-center justify-between mt-3 text-sm">
                   <span className="font-bold text-white">
-                    Achieved <b className="font-extrabold text-white">{fmtTargetNum(t.achieved_value)}</b>
-                    {' of '}
-                    <b className="font-extrabold text-white">{fmtTargetNum(t.target_value)}</b>
+                    {t.calculation_status === 'unsupported'
+                      ? 'Achievement calculation unavailable'
+                      : <>Achieved <b className="font-extrabold text-white">{fmtTargetNum(t.achieved_value)}</b>
+                        {' of '}
+                        <b className="font-extrabold text-white">{fmtTargetNum(t.target_value)}</b></>}
                   </span>
-                  <span className="font-extrabold text-white">{pct}%</span>
+                  <span className="font-extrabold text-white">{pct == null ? 'N/A' : `${pct}%`}</span>
                 </div>
 
-                <div className="mt-2 h-2 rounded-full bg-white/35 overflow-hidden">
+                {pct != null && <div className="mt-2 h-2 rounded-full bg-white/35 overflow-hidden">
                   <div
                     className="h-full rounded-full bg-white"
                     style={{ width: `${Math.min(Math.max(pct, 0), 100)}%` }}
                   />
-                </div>
+                </div>}
               </div>
             )
           })}

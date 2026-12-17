@@ -40,7 +40,7 @@ const EMPTY = {
   gps_lat: '', gps_lng: '', gps_accuracy: '', discovery_date: '', remarks: '',
 }
 
-export default function DiscoveriesTab() {
+export default function DiscoveriesTab({ title = null }) {
   const { can } = useAuth()
   const [sp] = useSearchParams()
   const [rows, setRows] = useState(null)
@@ -55,8 +55,7 @@ export default function DiscoveriesTab() {
   const canCreate = can('discovery.create')
 
   useEffect(() => {
-    // The assignable lookup, not /users: /users needs staff.view, which an
-    // Account & Records Officer lacks, so the officer picker came back empty.
+    // The assignable lookup applies server-side permission and scope checks.
     Promise.all([
       api.get('/lookup/assignable', { params: { task_type: 'Account & Record Processing' } }),
       api.get('/lookup/assignable', { params: { task_type: 'Enforcement Visit' } }),
@@ -168,7 +167,9 @@ export default function DiscoveriesTab() {
     <div className="space-y-3">
       <PageTitle
         sub="Register of unregistered property finds — review, classify, then route (Path A: Account & Records · Path V: Valuation → AC)."
-        right={canCreate && <Btn onClick={() => setOpenNew(true)}>+ New Discovery</Btn>} />
+        right={canCreate && <Btn onClick={() => setOpenNew(true)}>+ New Discovery</Btn>}>
+        {title}
+      </PageTitle>
 
       <ErrorBox error={err} />
       {notice && <div className="rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-100 px-4 py-3 text-sm">{notice}</div>}

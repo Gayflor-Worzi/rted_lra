@@ -149,8 +149,31 @@ export async function markOutboxFailed(db, id, error, userId) {
 
 export async function deleteOutboxRow(db, id, userId) {
   const ownerId = requireOwner(userId)
-  const result = await db.runAsync('DELETE FROM outbox WHERE id = ? AND owner_user_id = ?', id, ownerId)
-  return result.changes > 0
+  let deleted = false
+  await db.withTransactionAsync(async () => {
+    const row = await getOutboxRow(db, id, ownerId)
+    if (!row) return
+    const dependents = await db.getFirstAsync(
+      "SELECT id FROM outbox WHERE owner_user_id = ? AND parent_transaction_id = ? AND status != 'synced' LIMIT 1",
+      ownerId,
+      row.local_transaction_id,
+    )
+    if (dependents) return
+    const result = await db.runAsync('DELETE FROM outbox WHERE id = ? AND owner_user_id = ?', id, ownerId)
+    deleted = result.changes > 0
+  })
+  return deleted
+}
+
+export async function hasOutboxDependents(db, id, userId) {
+  const ownerId = requireOwner(userId)
+  const row = await getOutboxRow(db, id, ownerId)
+  if (!row) return false
+  return Boolean(await db.getFirstAsync(
+    "SELECT id FROM outbox WHERE owner_user_id = ? AND parent_transaction_id = ? AND status != 'synced' LIMIT 1",
+    ownerId,
+    row.local_transaction_id,
+  ))
 }
 
 export async function pruneOutbox(db, userId, days = 7) {

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\EnforcementEscalationRequest;
 use App\Models\PropertyBill;
 use App\Models\Task;
 use App\Models\TaskEngagement;
@@ -96,7 +97,7 @@ class TaskWorkflowService
             } elseif ($task->status === '72-Hour Warning') {
                 $milestone = $this->milestone('Final enforcement due', $final?->copy()->addDays(3), $today);
             } elseif ($task->status === 'Escalated') {
-                $milestone = $this->milestone('Closure review due', $final?->copy()->addDays(21), $today);
+                $milestone = $this->milestone('Referral to Legal due', $final?->copy()->addDays(3), $today);
             }
         }
 
@@ -133,7 +134,8 @@ class TaskWorkflowService
             ['key' => 'reminder30', 'label' => '30-Day Reminder'],
             ['key' => 'demand72', 'label' => '72-Hour Demand'],
             ['key' => 'final', 'label' => 'Final Enforcement'],
-            ['key' => 'closure', 'label' => 'Closure'],
+            ['key' => 'legal', 'label' => 'Referred to Legal'],
+            ['key' => 'closed', 'label' => 'Closed'],
             ['key' => 'paid', 'label' => 'Paid / Resolved'],
         ];
 
@@ -147,7 +149,8 @@ class TaskWorkflowService
             '30-Day Warning' => 'reminder30',
             '72-Hour Warning' => 'demand72',
             'Escalated' => 'final',
-            'Closed' => 'closure',
+            'Referred to Legal' => 'legal',
+            'Closed' => 'closed',
             'Resolved', 'Paid' => 'paid',
             default => 'followup',
         };
@@ -155,29 +158,33 @@ class TaskWorkflowService
         $billDone = $bill && $task->reference_type === 'property_bill';
         $notice = $billDone && $bill->thirty_day_notice_date !== null;
         $final = $billDone && $bill->final_notice_date !== null;
-        $closed = $billDone && in_array($bill->escalation_stage, ['Closure', 'Escalated', 'Paid', 'Resolved'], true);
+        $referred = $billDone && in_array($bill->escalation_stage, ['Referred to Legal', 'Closure', 'Escalated', 'Paid', 'Resolved'], true);
+        $closed = $billDone && in_array($bill->escalation_stage, ['Closure', 'Paid', 'Resolved'], true);
 
         $doneKeys = [];
         if ($status !== 'Logged' && $status !== 'Awaiting Assignment') {
             array_push($doneKeys, 'logged', 'assigned');
         }
-        if ($doneFrom(['Delivered', 'Payment Follow-up', '30-Day Warning', '72-Hour Warning', 'Escalated', 'Closed', 'Resolved', 'Paid'])) {
+        if ($doneFrom(['Delivered', 'Payment Follow-up', '30-Day Warning', '72-Hour Warning', 'Escalated', 'Referred to Legal', 'Closed', 'Resolved', 'Paid'])) {
             $doneKeys[] = 'delivery';
         }
-        if ($doneFrom(['Payment Follow-up', '30-Day Warning', '72-Hour Warning', 'Escalated', 'Closed', 'Resolved', 'Paid'])) {
+        if ($doneFrom(['Payment Follow-up', '30-Day Warning', '72-Hour Warning', 'Escalated', 'Referred to Legal', 'Closed', 'Resolved', 'Paid'])) {
             $doneKeys[] = 'followup';
         }
-        if ($notice || $doneFrom(['30-Day Warning', '72-Hour Warning', 'Escalated', 'Closed', 'Resolved', 'Paid'])) {
+        if ($notice || $doneFrom(['30-Day Warning', '72-Hour Warning', 'Escalated', 'Referred to Legal', 'Closed', 'Resolved', 'Paid'])) {
             $doneKeys[] = 'reminder30';
         }
-        if ($final || $doneFrom(['72-Hour Warning', 'Escalated', 'Closed', 'Resolved', 'Paid'])) {
+        if ($final || $doneFrom(['72-Hour Warning', 'Escalated', 'Referred to Legal', 'Closed', 'Resolved', 'Paid'])) {
             $doneKeys[] = 'demand72';
         }
-        if ($doneFrom(['Escalated', 'Closed', 'Resolved', 'Paid'])) {
+        if ($doneFrom(['Escalated', 'Referred to Legal', 'Closed', 'Resolved', 'Paid'])) {
             $doneKeys[] = 'final';
         }
+        if ($referred || $doneFrom(['Referred to Legal', 'Closed', 'Resolved', 'Paid'])) {
+            $doneKeys[] = 'legal';
+        }
         if ($closed || $doneFrom(['Closed', 'Resolved', 'Paid'])) {
-            $doneKeys[] = 'closure';
+            $doneKeys[] = 'closed';
         }
         if ($doneFrom(['Resolved', 'Paid'])) {
             $doneKeys[] = 'paid';
@@ -199,15 +206,18 @@ class TaskWorkflowService
     }
 
     /** Advance one bill through the ladder; logs the engagement. */
-    public function advanceBill(PropertyBill $bill, ?User $actor = null): ?array
-    {
+    public function advanceBill(
+        PropertyBill $bill,
+        ?User $actor = null,
+        ?EnforcementEscalationRequest $approval = null,
+    ): ?array {
         $result = $this->escalation->evaluate($bill);
 
         if (! $result['eligible_action']) {
             return null;
         }
 
-        $stage = $this->escalation->autoAdvance($bill, $actor);
+        $stage = $this->escalation->autoAdvance($bill, $actor, $approval);
 
         if (! $stage) {
             return null;
@@ -227,11 +237,14 @@ class TaskWorkflowService
     }
 
     /** Advance a single task's linked bill. Returns descriptor + result. */
-    public function advanceTask(Task $task, ?User $actor = null): array
-    {
+    public function advanceTask(
+        Task $task,
+        ?User $actor = null,
+        ?EnforcementEscalationRequest $approval = null,
+    ): array {
         $bill = $this->resolveBill($task);
 
-        $result = $bill ? $this->advanceBill($bill, $actor) : null;
+        $result = $bill ? $this->advanceBill($bill, $actor, $approval) : null;
 
         return [
             'advanced' => $result !== null,
@@ -290,6 +303,25 @@ class TaskWorkflowService
         }
 
         $evaluated = $this->escalation->evaluate($bill);
+        if ($evaluated['eligible_action']
+            && in_array($task->status, [
+                'Delivered',
+                'Payment Follow-up',
+                '30-Day Warning',
+                '72-Hour Warning',
+                'Escalated',
+            ], true)) {
+            return [
+                'kind' => 'advance',
+                'verb' => 'Request escalation review',
+                'permissions' => ['enforcement.escalate', 'enforcement.workflow.advance'],
+                'notes' => $evaluated['reason'],
+                'due_date' => $task->due_date?->toDateString(),
+                'overdue' => $task->isOverdue(),
+                'auto_at' => null,
+            ];
+        }
+
         $auto = match ($task->status) {
             'Delivered', 'Payment Follow-up' => [
                 'verb' => 'Begin collection follow-up',
@@ -298,18 +330,19 @@ class TaskWorkflowService
             ],
             '30-Day Warning' => [
                 'verb' => 'Await 72-Hour Demand window',
-                'permissions' => ['tasks.escalate', 'enforcement.escalate'],
+                'permissions' => ['enforcement.workflow.advance'],
                 'auto_at' => $bill->thirty_day_notice_date?->copy()->addDays(30),
             ],
             '72-Hour Warning' => [
                 'verb' => 'Execute final enforcement',
-                'permissions' => ['tasks.escalate', 'enforcement.escalate'],
+                'permissions' => ['enforcement.workflow.advance'],
                 'auto_at' => $bill->final_notice_date?->copy()->addDays(3),
             ],
             'Escalated' => [
-                'verb' => 'Close case for legal recovery',
-                'permissions' => ['tasks.escalate', 'tasks.reopen'],
-                'auto_at' => $bill->final_notice_date?->copy()->addDays(21),
+                'verb' => 'Refer case to Legal for closure',
+                'permissions' => ['enforcement.escalate', 'enforcement.workflow.advance'],
+                'notes' => 'SOP 5.2.6: Manager forwards unresolved case to Legal Department for closure (Section 78). Referral is not closure.',
+                'auto_at' => $bill->final_notice_date?->copy()->addDays(3),
             ],
             default => null,
         };
@@ -341,7 +374,7 @@ class TaskWorkflowService
             'Awaiting Assignment' => ['verb' => 'Assign an officer', 'permissions' => ['tasks.assign', 'me.assign_walkin'], 'notes' => 'Assign this case from the queue.'],
             'Assigned', 'Out for Delivery' => ['verb' => 'Progress the assignment', 'permissions' => ['tasks.complete'], 'notes' => 'Complete or record the assigned work.'],
             'Delivered' => ['verb' => 'Move to payment follow-up', 'permissions' => ['tasks.complete'], 'notes' => 'Bill delivered; begin the collection follow-up.'],
-            'Payment Follow-up' => ['verb' => 'Escalate or claim payment', 'permissions' => ['tasks.escalate', 'enforcement.escalate'], 'notes' => 'Escalate for the 30-day notice, or record a payment claim.'],
+            'Payment Follow-up' => ['verb' => 'Request escalation review', 'permissions' => ['enforcement.escalate'], 'notes' => 'Submit an eligible escalation request for Enforcement Manager review.'],
         ];
 
         $def = $map[$task->status] ?? null;
@@ -412,7 +445,7 @@ class TaskWorkflowService
             'issue_thirty_day' => [TaskEngagement::TYPE_REMINDER_30_DAY, 'notice_issued', $notesPrefix.'30-Day Reminder issued.'],
             'issue_seventy_two_hour' => [TaskEngagement::TYPE_DEMAND_72_HOUR, 'notice_issued', $notesPrefix.'72-Hour Demand issued.'],
             'final_enforcement' => [TaskEngagement::TYPE_FINAL_ENFORCEMENT, 'notice_served', $notesPrefix.'Final enforcement engaged.'],
-            'closure' => [TaskEngagement::TYPE_CLOSURE, 'closed', $notesPrefix.'Case closed after prolonged escalation — legal recovery.'],
+            'closure' => [TaskEngagement::TYPE_CLOSURE, 'referred_to_legal', $notesPrefix.'Case referred to Legal Department for closure (SOP 5.2.6, Section 78). Referral recorded; not closure.'],
         ];
 
         [$type, $outcome, $notes] = $map[$action] ?? [TaskEngagement::TYPE_NOTE, null, null];

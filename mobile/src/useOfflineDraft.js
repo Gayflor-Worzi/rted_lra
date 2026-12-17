@@ -1,13 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { getOfflineDraft, saveOfflineDraft, deleteOfflineDraft } from './db'
+import { shouldRestoreDraft } from './offlineDraftStore.mjs'
 
 export function useOfflineDraft(draftKey, userId, value, restore, shouldSave = true) {
   const restoreRef = useRef(restore)
   restoreRef.current = restore
   const serializedValue = JSON.stringify(value)
+  const serializedValueRef = useRef(serializedValue)
+  serializedValueRef.current = serializedValue
   const [ready, setReady] = useState(false)
   const [error, setError] = useState('')
   const suppressedValue = useRef(null)
+  const identity = JSON.stringify([userId, draftKey])
+  const hydrationRef = useRef({ identity, initialValue: serializedValue, hasUserEdited: false })
+  if (hydrationRef.current.identity !== identity) {
+    hydrationRef.current = { identity, initialValue: serializedValue, hasUserEdited: false }
+  } else if (!ready && serializedValue !== hydrationRef.current.initialValue) {
+    hydrationRef.current.hasUserEdited = true
+  }
 
   useEffect(() => {
     let active = true
@@ -18,7 +28,14 @@ export function useOfflineDraft(draftKey, userId, value, restore, shouldSave = t
     }
     getOfflineDraft(userId, draftKey).then((draft) => {
       if (!active) return
-      if (draft) restoreRef.current(draft)
+      const hydration = hydrationRef.current
+      if (draft && hydration.identity === identity && shouldRestoreDraft({
+        hasUserEdited: hydration.hasUserEdited,
+        currentValue: serializedValueRef.current,
+        initialValue: hydration.initialValue,
+      })) {
+        restoreRef.current(draft)
+      }
       setError('')
       setReady(true)
     }).catch((cause) => {
@@ -27,7 +44,7 @@ export function useOfflineDraft(draftKey, userId, value, restore, shouldSave = t
       setReady(true)
     })
     return () => { active = false }
-  }, [draftKey, userId])
+  }, [draftKey, identity, userId])
 
   useEffect(() => {
     if (!ready || userId == null || !shouldSave) return undefined

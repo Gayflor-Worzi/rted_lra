@@ -11,8 +11,8 @@ use App\Services\AssignmentEligibilityService;
 use App\Services\TaskService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
-use Tests\Feature\Concerns\LocalDemoUsers;
 use Tests\Feature\Concerns\ApprovedEnforcementAssignments;
+use Tests\Feature\Concerns\LocalDemoUsers;
 use Tests\TestCase;
 
 /**
@@ -27,8 +27,8 @@ use Tests\TestCase;
  */
 class AccountTasksTest extends TestCase
 {
-    use LocalDemoUsers;
     use ApprovedEnforcementAssignments;
+    use LocalDemoUsers;
     use RefreshDatabase;
 
     protected function setUp(): void
@@ -104,7 +104,9 @@ class AccountTasksTest extends TestCase
      */
     public function test_the_assignable_lookup_also_serves_the_valuation_assignment_picker(): void
     {
-        Sanctum::actingAs($this->manager());
+        // The Valuation Manager owns assignment decisions for this task type;
+        // an Account Manager must not enumerate staff in another section.
+        Sanctum::actingAs(User::where('email', 'val.manager@test.lra')->firstOrFail());
 
         $rows = $this->getJson('/api/v1/lookup/assignable?task_type='.urlencode(Task::TYPE_VALUATION))
             ->assertOk()

@@ -23,12 +23,15 @@ use App\Services\BillScopeService;
 use App\Services\DataIntegrityService;
 use App\Services\EnforcementOfficerAssignmentService;
 use App\Services\ManagementPerformanceService;
+use App\Services\TaskWorkflowService;
 use App\Support\BusinessClock;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 
 class DashboardController extends Controller
 {
@@ -450,8 +453,7 @@ class DashboardController extends Controller
             'total_tax_due' => round((float) $rows->sum(fn ($b) => (float) $b->total_tax_due), 2),
             'outstanding' => round((float) $rows->sum(fn ($b) => (float) $b->outstanding_balance), 2),
             'amount_paid' => round((float) Payment::whereIn('bill_id', $rows->pluck('id')->all())->sum('amount'), 2),
-            'amount_verified' => round((float) PaymentVerification::whereIn('bill_id', $rows->pluck('id')->all())
-                ->whereIn('verification_status', ['Verified', 'Confirmed'])->sum('amount_claimed'), 2),
+            'amount_verified' => round((float) Payment::whereIn('bill_id', $rows->pluck('id')->all())->sum('amount'), 2),
             'properties' => $rows->pluck('property_id')->filter(fn ($v) => $v !== null)->unique()->count(),
             'areas' => $rows->pluck('property_address')->filter(fn ($v) => $v !== null)->unique()->count(),
             'by_classification' => $rows->groupBy(fn ($b) => ($b->property_classification ?: '-'))->map->count()->sortKeys()->toArray(),
@@ -461,7 +463,7 @@ class DashboardController extends Controller
     /** Target + live-achieved performance summary for the user. */
     private function performanceSummary(User $user, Collection $taskRows, Collection $billRows): array
     {
-        if (app(\App\Services\ManagementPerformanceService::class)->isManagementRole($user)) {
+        if (app(ManagementPerformanceService::class)->isManagementRole($user)) {
             return [
                 'classification' => 'management',
                 'has_target' => false,
@@ -469,9 +471,13 @@ class DashboardController extends Controller
                 'overall' => [
                     'has_targets' => false,
                     'targets_count' => 0,
-                    'target_value' => 0,
-                    'achieved_value' => 0,
+                    'supported_targets_count' => 0,
+                    'unsupported_targets_count' => 0,
+                    'target_value' => 0.0,
+                    'achieved_value' => 0.0,
                     'completion_rate' => null,
+                    'calculation_status' => 'no_targets',
+                    'metric_groups' => [],
                 ],
             ];
         }
@@ -528,7 +534,8 @@ class DashboardController extends Controller
     private function presentPerformanceTarget(StaffTarget $target): array
     {
         $targetValue = (float) $target->target_value;
-        $achieved = (float) round($target->computeAchievedValue(), 2);
+        $supported = $target->isComputedMetric();
+        $achieved = $supported ? (float) round($target->computeAchievedValue(), 2) : null;
         [$start, $end] = $target->effectiveWindow();
 
         return [
@@ -542,7 +549,8 @@ class DashboardController extends Controller
             'window' => ['start' => $start->toDateString(), 'end' => $end->toDateString()],
             'target_value' => $targetValue,
             'achieved_value' => $achieved,
-            'completion_rate' => $targetValue > 0 ? round(($achieved / $targetValue) * 100, 1) : 0.0,
+            'completion_rate' => $supported && $targetValue > 0 ? round(($achieved / $targetValue) * 100, 1) : null,
+            'calculation_status' => $supported ? 'calculated' : 'unsupported',
             'measurement_unit' => $target->measurement_unit,
             'status' => $target->status,
             'is_active' => $target->isActive(),
@@ -550,34 +558,62 @@ class DashboardController extends Controller
     }
 
     /**
-     * Weighted accumulated performance across every target the user can see.
-     *
-     * Combined % is Σachieved / Σtarget (never an average of the per-target
-     * percentages), so differently sized targets contribute proportionately.
-     * Achieved quantities are preserved as recorded even when they exceed the
-     * target; only the displayed percentage is clamped to 0–100. A combined
-     * target of zero has no meaningful ratio and is returned as null (the
-     * clients render N/A) instead of dividing by zero.
+     * Aggregate targets only when both their metric and measurement unit match.
      *
      * @param  Collection<int, array<string, mixed>>  $targets
      * @return array<string, mixed>
      */
     private function presentOverallPerformance(Collection $targets): array
     {
-        $count = $targets->count();
-        $targetTotal = round((float) $targets->sum('target_value'), 2);
-        $achievedTotal = round((float) $targets->sum('achieved_value'), 2);
+        $metricGroups = $targets
+            ->groupBy(function (array $target): string {
+                $unit = trim((string) ($target['measurement_unit'] ?? ''));
 
-        $percentage = $targetTotal > 0
-            ? round(max(0, min(($achievedTotal / $targetTotal) * 100, 100)), 1)
-            : null;
+                return json_encode([$target['metric'], $unit !== '' ? $unit : null], JSON_THROW_ON_ERROR);
+            })
+            ->map(function (Collection $group): array {
+                $first = $group->first();
+                $calculated = $group->every(fn (array $target) => $target['calculation_status'] === 'calculated'
+                    && $target['achieved_value'] !== null);
+                $targetValue = round((float) $group->sum('target_value'), 2);
+                $achievedValue = $calculated
+                    ? round((float) $group->sum('achieved_value'), 2)
+                    : null;
+
+                return [
+                    'metric' => $first['metric'],
+                    'metric_label' => Str::headline($first['metric']),
+                    'measurement_unit' => $first['measurement_unit'] ?: null,
+                    'targets_count' => $group->count(),
+                    'target_value' => $targetValue,
+                    'achieved_value' => $achievedValue,
+                    'achievement_percent' => $achievedValue === null || $targetValue <= 0
+                        ? null
+                        : round(max(0, min(($achievedValue / $targetValue) * 100, 100)), 1),
+                    'calculation_status' => $calculated ? 'calculated' : 'unsupported',
+                    'verification_status' => $calculated ? 'verified' : 'unavailable',
+                ];
+            })
+            ->values();
+
+        $count = $targets->count();
+        $supportedCount = $targets->where('calculation_status', 'calculated')->count();
+        $singleGroup = $metricGroups->count() === 1 ? $metricGroups->first() : null;
 
         return [
             'has_targets' => $count > 0,
             'targets_count' => $count,
-            'target_value' => $targetTotal,
-            'achieved_value' => $achievedTotal,
-            'completion_rate' => $percentage,
+            'supported_targets_count' => $supportedCount,
+            'unsupported_targets_count' => $count - $supportedCount,
+            'target_value' => $singleGroup['target_value'] ?? ($count === 0 ? 0.0 : null),
+            'achieved_value' => $singleGroup['achieved_value'] ?? ($count === 0 ? 0.0 : null),
+            'completion_rate' => $singleGroup['achievement_percent'] ?? null,
+            'calculation_status' => match (true) {
+                $count === 0 => 'no_targets',
+                $metricGroups->count() > 1 => 'grouped',
+                default => $singleGroup['calculation_status'],
+            },
+            'metric_groups' => $metricGroups->all(),
         ];
     }
 
@@ -612,16 +648,17 @@ class DashboardController extends Controller
         }
 
         if ($user->hasAnyPermission(['payments.view_queue', 'payments.verify', 'payments.view_history'])) {
-            $verified = PaymentVerification::where('verified_by', $user->id)
-                ->whereIn('verification_status', ['Verified', 'Confirmed'])->whereBetween('created_at', [$start, $end])
-                ->get(['amount_claimed']);
+            $verified = Payment::query()
+                ->where('verified_by', $user->id)
+                ->whereNotNull('verified_at')
+                ->whereBetween('verified_at', [$start, $end]);
 
             $out['payments_verified'] = [
-                'value' => $verified->count(),
+                'value' => (clone $verified)->count(),
                 'label' => 'Payments Verified',
             ];
             $out['collections_amount'] = [
-                'value' => round((float) $verified->sum('amount_claimed'), 2),
+                'value' => round((float) $verified->sum('amount'), 2),
                 'label' => 'Amount Verified',
             ];
         }
@@ -1025,6 +1062,21 @@ class DashboardController extends Controller
             'Missing permission to drill into '.$table
         );
 
+        if ($table === 'tasks') {
+            $request->validate([
+                'status' => ['nullable', Rule::in(Task::STATUSES)],
+                'status_group' => ['nullable', Rule::in(['active', 'pending', 'overdue', 'completed', 'assigned', 'escalated'])],
+                'task_type' => ['nullable', Rule::in(Task::TYPES)],
+                'assigned_to' => ['nullable', 'integer'],
+                'section' => ['nullable', 'string', 'max:100'],
+                'date_col' => ['sometimes', Rule::in(['created_at', 'due_date', 'completed_at'])],
+                'from' => ['nullable', 'date'],
+                'to' => ['nullable', 'date', 'after_or_equal:from'],
+                'page' => ['sometimes', 'integer', 'min:1'],
+                'per_page' => ['sometimes', 'integer', 'min:1'],
+            ]);
+        }
+
         // Build the base query (without scope restrictions initially, so we can apply them below).
         $rows = match ($table) {
             'tasks' => $this->drillTasks($request),
@@ -1045,14 +1097,15 @@ class DashboardController extends Controller
 
         $filtered = $this->applyDrillFilters($request, $rows);
 
+        $perPage = max(1, min((int) env('PAGINATION_MAX_PAGE', 200), (int) $request->query('per_page', 25)));
         $page = $filtered->orderBy($table === 'bills' ? 'tin' : 'id', $table === 'bills' ? 'asc' : 'desc')
             ->orderByDesc('id')
-            ->paginate($request->query('per_page', 25))
+            ->paginate($perPage)
             ->withQueryString();
 
         $page->getCollection()->transform(fn ($r) => $table === 'bills'
                 ? $this->presentDrillBill($r)
-                : $this->flattenDrillRow($r)
+                : ($table === 'tasks' ? $this->presentDrillTask($r) : $this->flattenDrillRow($r))
         );
 
         return response()->json(['data' => $page]);
@@ -1082,12 +1135,32 @@ class DashboardController extends Controller
 
     private function drillTasks(Request $request)
     {
-        $rows = Task::query()->with('assignedTo:id,full_name');
+        $rows = Task::query()->with(['assignedTo:id,full_name', 'assignedBy:id,full_name']);
         $rows->when($request->query('section'), fn ($b, $s) => $b->where('section', $s))
             ->when($request->query('status'), fn ($b, $s) => $b->where('status', $s))
+            ->when($request->query('task_type'), fn ($b, $type) => $b->where('task_type', $type))
+            ->when($request->query('assigned_to'), fn ($b, $id) => $b->where('assigned_to', (int) $id))
             ->when($request->query('my') === '1', fn ($b) => $b->where('assigned_to', $request->user()->id));
 
+        match ($request->query('status_group')) {
+            'active' => $rows->active(),
+            'pending' => $rows->whereNotIn('status', [...Task::COMPLETED_STATUSES, 'Escalated']),
+            'overdue' => $rows->overdue(),
+            'completed' => $rows->whereIn('status', Task::COMPLETED_STATUSES),
+            'assigned' => $rows->whereNotNull('assigned_to'),
+            'escalated' => $rows->where('status', 'Escalated'),
+            default => null,
+        };
+
         return $rows;
+    }
+
+    private function presentDrillTask(Task $task): array
+    {
+        return [
+            ...$this->flattenDrillRow($task),
+            'stage' => app(TaskWorkflowService::class)->stage($task),
+        ];
     }
 
     private function drillBills(Request $request)
@@ -1142,15 +1215,20 @@ class DashboardController extends Controller
         $out = $row->toArray();
 
         $nameKeys = [
-            'assigned_to', 'assignedTo', 'account_staff', 'accountStaff',
-            'enforcement_officer', 'enforcementOfficer', 'valuation_officer',
-            'valuationOfficer', 'officer', 'discovered_by', 'discoverer',
+            'assigned_to', 'assignedTo', 'assigned_by', 'assignedBy',
+            'account_staff', 'accountStaff', 'enforcement_officer', 'enforcementOfficer',
+            'valuation_officer', 'valuationOfficer', 'officer', 'discovered_by', 'discoverer',
             'created_by', 'createdBy', 'staff', 'user',
         ];
 
         foreach ($nameKeys as $key) {
             if (isset($out[$key]) && is_array($out[$key]) && array_key_exists('full_name', $out[$key])) {
-                $out[$key === 'assigned_to' || $key === 'assignedTo' ? 'assigned_to' : $key] = $out[$key]['full_name'] ?? ($out[$key]['email'] ?? null);
+                $outputKey = match ($key) {
+                    'assignedTo' => 'assigned_to',
+                    'assignedBy' => 'assigned_by',
+                    default => $key,
+                };
+                $out[$outputKey] = $out[$key]['full_name'] ?? ($out[$key]['email'] ?? null);
             }
         }
 
@@ -1237,11 +1315,27 @@ class DashboardController extends Controller
 
     private function applyDrillFilters(Request $request, $query)
     {
+        $table = $request->query('table');
+        $dateColumns = [
+            'tasks' => ['created_at', 'due_date', 'completed_at'],
+            'bills' => ['date_logged'],
+            'valuations' => ['created_at'],
+            'visits' => ['visit_date'],
+            'discoveries' => ['discovery_date'],
+            'staff' => ['created_at'],
+            'targets' => ['start_date'],
+            'payments' => ['created_at'],
+            'queries' => ['created_at'],
+            'flags' => ['created_at'],
+        ];
+        $dateColumn = $request->query('date_col', $dateColumns[$table][0] ?? 'created_at');
+        abort_unless(in_array($dateColumn, $dateColumns[$table] ?? ['created_at'], true), 422, 'Date filter is not supported for this drill table.');
+
         if ($from = $request->query('from')) {
-            $query->whereDate($request->query('date_col', 'created_at'), '>=', $from);
+            $query->whereDate($dateColumn, '>=', $from);
         }
         if ($to = $request->query('to')) {
-            $query->whereDate($request->query('date_col', 'created_at'), '<=', $to);
+            $query->whereDate($dateColumn, '<=', $to);
         }
 
         return $query;
@@ -1491,6 +1585,16 @@ class DashboardController extends Controller
     {
         $scope = $user->scopeLevel();
 
+        if ($table === 'tasks') {
+            $user->applyScope($rows, 'assigned_to');
+            $viewableTypes = AssignmentEligibilityService::viewableTypes($user);
+            if ($viewableTypes !== null) {
+                $rows->whereIn('task_type', $viewableTypes);
+            }
+
+            return;
+        }
+
         // Division/system scope users see all records — no further restriction needed.
         if (in_array($scope, ['division', 'system'], true)
             || $user->canPermission('dashboard.view_division')) {
@@ -1516,26 +1620,6 @@ class DashboardController extends Controller
         // the drill builder didn't fully restrict the dataset.
 
         switch ($table) {
-            case 'tasks':
-                // DrillTasks already has a 'my' filter; ensure own/team/scope is also applied.
-                if ($scope === 'own') {
-                    $rows->where('assigned_to', $user->id);
-                } elseif ($scope === 'team') {
-                    $rows->where(function ($q) use ($user) {
-                        $q->where('assigned_to', $user->id)
-                            ->orWhereIn('assigned_to', function ($qq) {
-                                $qq->select('id')->from('users')
-                                    ->where('supervisor_id', $user->id)
-                                    ->where('is_active', true);
-                            });
-                    });
-                }
-                // section scope: tasks in the user's section
-                else {
-                    $rows->where('section', $user->section_id);
-                }
-                break;
-
             case 'bills':
                 // Restrict bills to those associated with the user's authorized tasks/property.
                 $rows->whereIn('id', $this->drillBillIds($user, $scope));

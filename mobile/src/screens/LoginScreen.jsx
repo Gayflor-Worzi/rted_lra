@@ -6,7 +6,7 @@ import { theme } from '../theme'
 import { Btn, Logo } from '../components'
 
 export default function LoginScreen() {
-  const { login } = useAuth()
+  const { login, online } = useAuth()
   const insets = useSafeAreaInsets()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -33,6 +33,9 @@ export default function LoginScreen() {
           </View>
           <Text style={s.title}>Field Operations</Text>
           <Text style={s.sub}>Property Tax · Enforcement · Compliance{'\n'}Sign in to continue</Text>
+          {online === false ? (
+            <Text style={s.offlineNotice}>Offline mode: only accounts authenticated on this device previously can sign in.</Text>
+          ) : null}
 
           <View style={s.form}>
             <Text style={s.label}>EMAIL ADDRESS</Text>
@@ -71,6 +74,7 @@ const s = StyleSheet.create({
   logoRow: { alignItems: 'center', marginBottom: 6 },
   title: { fontSize: 28, fontWeight: '900', color: theme.colors.navy, textAlign: 'center', marginTop: 8 },
   sub: { fontSize: 14, color: theme.colors.textMuted, textAlign: 'center', marginTop: 8, lineHeight: 20 },
+  offlineNotice: { marginTop: 12, padding: 10, borderRadius: 8, backgroundColor: theme.colors.warningSoft || '#FFF4D6', color: theme.colors.textMuted, textAlign: 'center', fontSize: 12, lineHeight: 17 },
   form: { marginTop: 32 },
   label: { fontSize: 12, fontWeight: '800', color: theme.colors.navy, letterSpacing: 1, marginBottom: 8, textTransform: 'uppercase' },
   inputWrap: { flexDirection: 'row', alignItems: 'center', backgroundColor: theme.colors.bg, borderRadius: 12, borderWidth: 1.5, borderColor: theme.colors.border, paddingHorizontal: 12 },

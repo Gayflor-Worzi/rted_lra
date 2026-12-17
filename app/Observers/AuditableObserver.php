@@ -36,6 +36,8 @@ class AuditableObserver
 
     private function log(Model $model, string $action, array $old, array $new): void
     {
+        $old = $this->redactCredentials($old);
+        $new = $this->redactCredentials($new);
         $previousHash = AuditLog::query()->orderByDesc('id')->value('hash');
 
         // Arrays stored in JSON columns; the chain payload canonicalizes them
@@ -54,5 +56,18 @@ class AuditableObserver
         $entry->refresh();
 
         $entry->update(['hash' => $entry->computeHash()]);
+    }
+
+    private function redactCredentials(array $values): array
+    {
+        foreach ($values as $key => $value) {
+            if (preg_match('/password|token|secret|credential|keystore/i', (string) $key)) {
+                $values[$key] = '[redacted]';
+            } elseif (is_array($value)) {
+                $values[$key] = $this->redactCredentials($value);
+            }
+        }
+
+        return $values;
     }
 }

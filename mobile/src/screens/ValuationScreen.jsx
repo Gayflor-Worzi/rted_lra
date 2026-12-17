@@ -45,7 +45,8 @@ export default function ValuationScreen({ navigation }) {
         request: () => api.get('/valuations', { params }),
         select: (response) => response.data?.data?.data || response.data?.data || [],
         cacheSelect: (records) => Array.isArray(records)
-          ? records.filter((record) => String(record?.valuation_officer_id) === String(user.id))
+          ? records.filter((record) => record?.workspace_authorized
+            || String(record?.valuation_officer_id) === String(user.id))
           : [],
       })
       if (result.status === 'expired') {

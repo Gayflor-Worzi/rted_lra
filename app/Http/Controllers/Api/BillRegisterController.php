@@ -100,7 +100,8 @@ class BillRegisterController extends Controller
         if ($officerId) {
             $officer = User::find($officerId);
             abort_if(! $officer, 422, 'Assigned user not found.');
-            $this->authorizeEnforcementAssignment($request->user(), $officer);
+            app(\App\Services\EnforcementOrganizationService::class)
+                ->authorizeInitialBillAssignment($request->user(), $officer);
             abort_if(
                 ! AssignmentEligibilityService::canExecuteTaskType($officer, Task::TYPE_BILL_DELIVERY),
                 422,
@@ -113,16 +114,26 @@ class BillRegisterController extends Controller
             + ((float) ($data['penalty_charged'] ?? 0));
 
         try {
-            $bill = PropertyBill::create(array_merge($data, [
-                'account_staff_id' => $request->user()->id,
-                'date_logged' => $data['date_logged'] ?? now()->toDateString(),
-                'total_tax_due' => $data['total_tax_due'] ?? $total,
-                'outstanding_balance' => $data['outstanding_balance'] ?? ($data['total_tax_due'] ?? $total),
-                'case_status' => 'Logged',
-                'delivery_status' => 'Logged',
-                'payment_status' => 'Unpaid',
-                'assigned_enforcement_officer_id' => $officerId,
-            ]));
+            $bill = DB::transaction(function () use ($data, $officerId, $request, $total): PropertyBill {
+                $bill = PropertyBill::create(array_merge($data, [
+                    'account_staff_id' => $request->user()->id,
+                    'date_logged' => $data['date_logged'] ?? now()->toDateString(),
+                    'total_tax_due' => $data['total_tax_due'] ?? $total,
+                    'outstanding_balance' => $data['outstanding_balance'] ?? ($data['total_tax_due'] ?? $total),
+                    'case_status' => 'Logged',
+                    'delivery_status' => 'Logged',
+                    'payment_status' => 'Unpaid',
+                    'assigned_enforcement_officer_id' => $officerId,
+                ]));
+
+                $bill->update([
+                    'recipient_type' => $officerId ? PropertyBill::RECIPIENT_DIRECT : PropertyBill::RECIPIENT_WALK_IN,
+                ]);
+
+                $this->tasks->createTaskFromBill($bill, $officerId ? User::find($officerId) : null, $request->user());
+
+                return $bill->fresh(['enforcementOfficer', 'accountStaff']);
+            });
         } catch (QueryException $e) {
             // Unique-index backstop: two officers logging the same assessment
             // concurrently can both pass the check above. Re-surface the winner
@@ -137,15 +148,8 @@ class BillRegisterController extends Controller
             throw $e;
         }
 
-        $bill->update([
-            'recipient_type' => $officerId ? PropertyBill::RECIPIENT_DIRECT : PropertyBill::RECIPIENT_WALK_IN,
-        ]);
-
-        // Immediate assignment (Path A) vs enforcement queue (Path B)
-        $this->tasks->createTaskFromBill($bill, $officerId ? User::find($officerId) : null);
-
         return response()->json([
-            'data' => $this->present($bill->fresh(['enforcementOfficer', 'accountStaff'])),
+            'data' => $this->present($bill),
             'message' => 'Bill logged. Task created.',
         ], 201);
     }
@@ -174,6 +178,11 @@ class BillRegisterController extends Controller
         $this->authorizeBills('bills.edit');
 
         $this->ensureBillInScope($property_bill, includeAssignmentQueue: true);
+        abort_if(
+            $request->exists('assigned_enforcement_officer_id'),
+            403,
+            'Existing bill assignments must use an authorized assignment action.'
+        );
 
         $data = $request->validate([
             'taxpayer_name' => 'sometimes|string|max:255',
@@ -236,9 +245,10 @@ class BillRegisterController extends Controller
         $task = $property_bill->tasks()
             ->where('task_type', Task::TYPE_BILL_DELIVERY)
             ->where('reference_type', 'property_bill')
-            ->whereNull('assigned_to')
-            ->where('status', 'Awaiting Assignment')
+            ->whereNotIn('status', Task::COMPLETED_STATUSES)
             ->first();
+        abort_if(! $task, 422, 'No open Bill Delivery task is available for assignment.');
+        abort_if($task->status === 'Delivered', 422, 'A delivered bill task cannot be reassigned.');
         $this->authorizeEnforcementAssignment($request->user(), $officer, $task);
 
         $task = $this->tasks->assignBillTask($property_bill, $officer);
@@ -650,7 +660,7 @@ class BillRegisterController extends Controller
         return BillScopeService::userSeesAllBills($user);
     }
 
-    private function present(PropertyBill $bill): array
+    public function present(PropertyBill $bill): array
     {
         return [
             'id' => $bill->id,

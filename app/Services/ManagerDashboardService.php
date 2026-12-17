@@ -10,6 +10,7 @@ use App\Models\PaymentVerification;
 use App\Models\PropertyBill;
 use App\Models\PropertyDiscovery;
 use App\Models\Task;
+use App\Models\TaskEngagement;
 use App\Models\TaskHistory;
 use App\Models\User;
 use App\Models\Valuation;
@@ -105,18 +106,21 @@ class ManagerDashboardService
             ['key' => 'overdue', 'kind' => 'current', 'kpi_code' => 'AR_OVERDUE_TASKS', 'label' => 'Overdue Tasks', 'value' => $overdue, 'tone' => 'red', 'icon' => '⏰', 'link' => '/account/my-tasks'],
         ];
 
-        // ---------------- Financial summary ------------------------------------------------------------
-        $totalTaxDue = (clone $billBase)->sum('total_tax_due');
+        // ---------------- Financial summary (division-wide) --------------------
+        // Financial visibility is intentionally division-wide for the Account &
+        // Records Manager so the summary reflects all RETD bills and verified
+        // payments (including bills assigned to Enforcement). Operational queues,
+        // assignments, workload and task controls below remain scoped to the
+        // manager's ACCT authorization.
+        $deptBillBase = PropertyBill::query();
         $minLogged = substr((string) (clone $billBase)->min('date_logged'), 0, 10) ?: '—';
-        $verifiedPayments = $billIds !== null
-            ? Payment::whereIn('bill_id', $billIds)->sum('amount')
-            : Payment::query()->sum('amount');
-        $outstandingBalance = (clone $billBase)->sum('outstanding_balance');
-        $partialPayments = (clone $billBase)->where('payment_status', 'Partially Paid')->sum('outstanding_balance');
-        $fullyPaidBills = (clone $billBase)->where('payment_status', 'Paid')->sum('total_tax_due');
-        $unverifiedPayments = $billIds !== null
-            ? PaymentVerification::whereIn('bill_id', $billIds)->where('verification_status', PaymentVerification::STATUS_PENDING)->sum('amount_claimed')
-            : PaymentVerification::where('verification_status', PaymentVerification::STATUS_PENDING)->sum('amount_claimed');
+        $totalTaxDue = (clone $deptBillBase)->sum('total_tax_due');
+        $verifiedPayments = Payment::query()->sum('amount');
+        $outstandingBalance = (clone $deptBillBase)->sum('outstanding_balance');
+        $partialPayments = (clone $deptBillBase)->where('payment_status', 'Partially Paid')->sum('outstanding_balance');
+        $fullyPaidBills = (clone $deptBillBase)->where('payment_status', 'Paid')->sum('total_tax_due');
+        $unverifiedPayments = PaymentVerification::where('verification_status', PaymentVerification::STATUS_PENDING)
+            ->sum('amount_claimed');
 
         $financial = [
             ['label' => 'Total Tax Due', 'value' => round((float) $totalTaxDue, 2), 'money' => true],
@@ -129,24 +133,26 @@ class ManagerDashboardService
 
         // - Period activity (This Month) - event-date based (-7, -20.4, -66) -
         [$monthStart, $monthEnd, $monthLabel] = $this->monthlyRange();
-        $verifiedBase = $billIds !== null
-            ? PaymentVerification::whereIn('bill_id', $billIds)
-            : PaymentVerification::query();
+        // Payment verification activity is department-wide financial visibility;
+        // other period items remain scoped to the manager's ACCT operations.
+        $deptVerifiedBase = PaymentVerification::query();
         $amendBase = $billIds !== null
             ? BillAmendment::whereIn('bill_id', $billIds)
             : BillAmendment::query();
 
         $monthly = [
             ['key' => 'bills_logged_period', 'kind' => 'period', 'kpi_code' => 'AR_BILLS_LOGGED_PERIOD', 'label' => 'Bills Logged in RETD', 'value' => (clone $billBase)->where('date_logged', '>=', $monthStart->toDateString())->where('date_logged', '<', $monthEnd->toDateString())->count(), 'event' => 'Bill Logged', 'event_field' => 'date_logged', 'period' => $monthLabel],
-            ['key' => 'payments_verified_period', 'kind' => 'period', 'kpi_code' => 'AR_PAYMENTS_VERIFIED_PERIOD', 'label' => 'Payments Verified', 'value' => (clone $verifiedBase)->where('verification_status', PaymentVerification::STATUS_CONFIRMED)->where('verified_at', '>=', $monthStart)->where('verified_at', '<', $monthEnd)->count(), 'event' => 'Verified', 'event_field' => 'verified_at', 'period' => $monthLabel],
+            ['key' => 'payments_verified_period', 'kind' => 'period', 'kpi_code' => 'AR_PAYMENTS_VERIFIED_PERIOD', 'label' => 'Payments Verified', 'value' => (clone $deptVerifiedBase)->where('verification_status', PaymentVerification::STATUS_CONFIRMED)->where('verified_at', '>=', $monthStart)->where('verified_at', '<', $monthEnd)->count(), 'event' => 'Verified', 'event_field' => 'verified_at', 'period' => $monthLabel],
             ['key' => 'amendments_completed_period', 'kind' => 'period', 'kpi_code' => 'AR_AMENDMENTS_COMPLETED_PERIOD', 'label' => 'Amendments Completed', 'value' => (clone $amendBase)->where('amended_at', '>=', $monthStart)->where('amended_at', '<', $monthEnd)->count(), 'event' => 'Amendment Recorded', 'event_field' => 'amended_at', 'period' => $monthLabel],
             ['key' => 'tasks_completed_period', 'kind' => 'period', 'kpi_code' => 'AR_TASKS_COMPLETED_PERIOD', 'label' => 'Tasks Completed', 'value' => (clone $acctTaskBase)->whereIn('status', Task::COMPLETED_STATUSES)->where('completed_at', '>=', $monthStart)->where('completed_at', '<', $monthEnd)->count(), 'event' => 'Completed', 'event_field' => 'completed_at', 'period' => $monthLabel],
         ];
 
-        // ---------------- Payment verification status ------------------------------------------------------------
-        $verStats = $billIds !== null
-            ? PaymentVerification::whereIn('bill_id', $billIds)->selectRaw('verification_status, COUNT(*) as c')->groupBy('verification_status')->pluck('c', 'verification_status')->all()
-            : PaymentVerification::query()->selectRaw('verification_status, COUNT(*) as c')->groupBy('verification_status')->pluck('c', 'verification_status')->all();
+        // ---------------- Payment verification status (department-wide) ----------
+        $verStats = PaymentVerification::query()
+            ->selectRaw('verification_status, COUNT(*) as c')
+            ->groupBy('verification_status')
+            ->pluck('c', 'verification_status')
+            ->all();
 
         $paymentDonut = [
             'title' => 'Payment Verification Status',
@@ -180,8 +186,8 @@ class ManagerDashboardService
         // ---------------- Officer workload ------------------------------------------------------------
         $workload = $this->buildAccountWorkload($officerIds, $acctTypes);
 
-        // ---------------- Payment verification trend (last 6 months) ------------------------------------------------------------
-        $trend = $this->buildPaymentVerificationTrend($billIds);
+        // ---------------- Payment verification trend (last 6 months, department-wide) ---
+        $trend = $this->buildPaymentVerificationTrend(null);
 
         // ---------------- Charts ------------------------------------------------------------
         $charts = [
@@ -596,8 +602,9 @@ class ManagerDashboardService
 
         $fieldActivity = [
             ['label' => 'Visits Today', 'count' => (clone $todayVisits)->count(), 'tone' => 'blue'],
+            ['label' => 'Physical Visits Today', 'count' => (clone $todayVisits)->whereHas('engagement', fn ($q) => $q->where('engagement_type', TaskEngagement::TYPE_PHYSICAL_VISIT))->count(), 'tone' => 'blue'],
             ['label' => 'Delivered', 'count' => (clone $todayVisits)->where('delivery_status', EnforcementVisit::DELIVERY_DELIVERED)->count(), 'tone' => 'green'],
-            ['label' => 'Delivery Attempts', 'count' => (clone $todayVisits)->whereNotNull('visit_status')->where('delivery_status', '!=', EnforcementVisit::DELIVERY_DELIVERED)->count(), 'tone' => 'amber'],
+            ['label' => 'Unsuccessful Delivery Attempts', 'count' => (clone $todayVisits)->whereIn('delivery_status', [EnforcementVisit::DELIVERY_RETURNED, EnforcementVisit::DELIVERY_UNDELIVERED, EnforcementVisit::DELIVERY_NOT_MAILABLE])->count(), 'tone' => 'amber'],
             ['label' => 'Scheduled / Pending', 'count' => (clone $todayVisits)->whereNull('visit_status')->count(), 'tone' => 'amber'],
             ['label' => 'GPS Captured', 'count' => (clone $todayVisits)->whereNotNull('gps_coordinate')->count(), 'tone' => 'green'],
             ['label' => 'Evidence Submitted', 'count' => (clone $todayVisits)->whereNotNull('visit_photo')->count(), 'tone' => 'green'],
@@ -657,7 +664,7 @@ class ManagerDashboardService
         $monthly = [
             ['key' => 'bills_logged_period', 'kind' => 'period', 'kpi_code' => 'AR_BILLS_LOGGED_PERIOD', 'label' => 'Bills Logged in RETD', 'value' => (clone $billBase)->where('date_logged', '>=', $monthStart->toDateString())->where('date_logged', '<', $monthEnd->toDateString())->count(), 'event' => 'Bill Logged', 'event_field' => 'date_logged', 'period' => $monthLabel],
             ['key' => 'bills_delivered_period', 'kind' => 'period', 'kpi_code' => 'ENF_DELIVERED_PERIOD', 'label' => 'Bills Delivered', 'value' => (clone $billBase)->whereNotNull('delivery_date')->where('delivery_date', '>=', $monthStart->toDateString())->where('delivery_date', '<', $monthEnd->toDateString())->count(), 'event' => 'Delivered', 'event_field' => 'delivery_date', 'period' => $monthLabel],
-            ['key' => 'delivery_attempts_period', 'kind' => 'period', 'kpi_code' => 'ENF_DELIVERY_ATTEMPTS_PERIOD', 'label' => 'Delivery Attempts', 'value' => (clone $visitsBase)->whereNotNull('visit_date')->where('visit_date', '>=', $monthStart->toDateString())->where('visit_date', '<', $monthEnd->toDateString())->count(), 'event' => 'Field Visit', 'event_field' => 'visit_date', 'period' => $monthLabel],
+            ['key' => 'delivery_attempts_period', 'kind' => 'period', 'kpi_code' => 'ENF_DELIVERY_ATTEMPTS_PERIOD', 'label' => 'Unsuccessful Delivery Attempts', 'value' => (clone $visitsBase)->whereIn('delivery_status', [EnforcementVisit::DELIVERY_RETURNED, EnforcementVisit::DELIVERY_UNDELIVERED, EnforcementVisit::DELIVERY_NOT_MAILABLE])->whereNotNull('visit_date')->where('visit_date', '>=', $monthStart->toDateString())->where('visit_date', '<', $monthEnd->toDateString())->count(), 'event' => 'Unsuccessful bill delivery activity', 'event_field' => 'visit_date', 'period' => $monthLabel],
             ['key' => 'reminders_30_period', 'kind' => 'period', 'kpi_code' => 'ENF_30DAY_REMINDER_PERIOD', 'label' => '30-Day Reminders Issued', 'value' => (clone $billBase)->whereNotNull('thirty_day_notice_date')->where('thirty_day_notice_date', '>=', $monthStart->toDateString())->where('thirty_day_notice_date', '<', $monthEnd->toDateString())->count(), 'event' => 'Reminder Issued', 'event_field' => 'thirty_day_notice_date', 'period' => $monthLabel],
             ['key' => 'final_notices_period', 'kind' => 'period', 'kpi_code' => 'ENF_FINAL_NOTICE_PERIOD', 'label' => 'Final Notices Issued', 'value' => (clone $billBase)->whereNotNull('final_notice_date')->where('final_notice_date', '>=', $monthStart->toDateString())->where('final_notice_date', '<', $monthEnd->toDateString())->count(), 'event' => 'Notice Issued', 'event_field' => 'final_notice_date', 'period' => $monthLabel],
             ['key' => 'paid_completed_period', 'kind' => 'period', 'kpi_code' => 'ENF_PAID_COMPLETED_PERIOD', 'label' => 'Cases Paid / Completed', 'value' => Task::query()->whereIn('task_type', [Task::TYPE_BILL_DELIVERY, Task::TYPE_PAYMENT_FOLLOWUP, Task::TYPE_ENFORCEMENT_VISIT])->whereIn('assigned_to', $officerIds)->whereIn('status', Task::COMPLETED_STATUSES)->whereNotNull('completed_at')->where('completed_at', '>=', $monthStart)->where('completed_at', '<', $monthEnd)->count(), 'event' => 'Completed', 'event_field' => 'completed_at', 'period' => $monthLabel],

@@ -246,7 +246,7 @@ export default function NewDiscoveryScreen({ navigation }) {
         }] : []),
       ]
       const result = await queueBundleAndFlush('discovery', payload, children)
-      if (result.status !== 'failed') await clearDraft()
+      if (result.status === 'synced' && result.allSynced) await clearDraft()
       Alert.alert(
         result.status === 'synced' && result.allSynced ? 'Discovery submitted' : result.status === 'failed' ? 'Sync failed — review required' : 'Pending Sync',
         result.status === 'synced' && result.allSynced

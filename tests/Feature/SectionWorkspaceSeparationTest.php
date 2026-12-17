@@ -11,8 +11,8 @@ use App\Services\SectionWorkspaceService;
 use App\Services\TaskService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
-use Tests\Feature\Concerns\LocalDemoUsers;
 use Tests\Feature\Concerns\ApprovedEnforcementAssignments;
+use Tests\Feature\Concerns\LocalDemoUsers;
 use Tests\TestCase;
 
 /**
@@ -28,8 +28,8 @@ use Tests\TestCase;
  */
 class SectionWorkspaceSeparationTest extends TestCase
 {
-    use LocalDemoUsers;
     use ApprovedEnforcementAssignments;
+    use LocalDemoUsers;
     use RefreshDatabase;
 
     protected function setUp(): void
@@ -155,11 +155,10 @@ class SectionWorkspaceSeparationTest extends TestCase
     }
 
     /* ------------------------------------------------------------------ */
-    /*  AC-02 — no other section's work is visible, and enforcement is off */
-    /*  limits to the Assistant Commissioner on the enforcement surface */
+    /*  AC-02 — the AC desk stays isolated; the enforcement register is read-only */
     /* ------------------------------------------------------------------ */
 
-    public function test_ac_never_sees_non_approval_tasks_and_cannot_enter_enforcement(): void
+    public function test_ac_desk_is_isolated_and_enforcement_register_is_read_only(): void
     {
         $ac = $this->ac();
 
@@ -191,10 +190,15 @@ class SectionWorkspaceSeparationTest extends TestCase
         $this->assertCount(1, $engine);
         $this->assertSame(Task::TYPE_AC_APPROVAL, $engine[0]['task_type']);
 
-        // Enforcement is out of scope for the AC regardless of their old
-        // 'enforcement.view_assignments' shortcut.
+        // The AC may view enforcement status but does not operate its workspace.
         $this->assertFalse(SectionWorkspaceService::canAccess($ac, 'enforcement'));
-        $this->getJson('/api/v1/tasks?workspace=enforcement')->assertStatus(403);
+        $this->assertTrue(SectionWorkspaceService::canViewWorkspace($ac, 'enforcement'));
+        $enforcement = $this->getJson('/api/v1/tasks?workspace=enforcement')
+            ->assertOk()
+            ->json('data.data');
+        $this->assertCount(1, $enforcement);
+        $this->assertSame(Task::TYPE_BILL_DELIVERY, $enforcement[0]['task_type']);
+        $this->assertNotContains(Task::TYPE_AC_APPROVAL, collect($enforcement)->pluck('task_type')->all());
     }
 
     /* ------------------------------------------------------------------ */
@@ -323,13 +327,12 @@ class SectionWorkspaceSeparationTest extends TestCase
 
         $manager = $this->accountManager();
 
-        // enforcement.view_assignments is the Account Manager's read-level right
-        // to the enforcement register — browse only, never assign. The Assistant
-        // Commissioner holds the same permission but stays excluded (see AC-02).
+        // The register permission does not by itself charter this role to browse
+        // enforcement tasks; payment verification remains a separate workflow.
         $this->assertTrue($manager->canPermission('enforcement.view_assignments'));
         $this->assertFalse(SectionWorkspaceService::canAccess($manager, 'enforcement'));
         Sanctum::actingAs($manager);
-        $this->getJson('/api/v1/tasks?workspace=enforcement')->assertOk();
+        $this->getJson('/api/v1/tasks?workspace=enforcement')->assertForbidden();
 
         // But the Account workspace is theirs, fully.
         $rows = $this->getJson('/api/v1/account/my-tasks')->assertOk()->json('data.data');

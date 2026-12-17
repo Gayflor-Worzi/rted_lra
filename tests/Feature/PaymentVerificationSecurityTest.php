@@ -63,6 +63,7 @@ class PaymentVerificationSecurityTest extends TestCase
             'tax_amount' => $total,
             'payment_status' => 'Unpaid',
             'case_status' => 'Logged',
+            'account_staff_id' => User::where('email', 'account.manager@test.lra')->value('id'),
         ]);
 
         Task::create([
@@ -407,6 +408,7 @@ class PaymentVerificationSecurityTest extends TestCase
     public function test_confirm_is_refused_outside_the_actors_record_scope(): void
     {
         [$bill] = [$this->bill('DOC-1001', 'P-0001', $this->officer())];
+        $bill->update(['account_staff_id' => null]);
         Sanctum::actingAs($this->officer());
         $claimId = $this->submitClaim($bill);
 

@@ -76,7 +76,7 @@ class SectionWorkspaceService
             // gaining assignment rights. Enforcement Supervisors have the distinct
             // operational assignment permission for the unassigned bill queue.
             'view_permissions' => ['enforcement.view_assignments'],
-            'view_roles' => ['Account Manager'],
+            'view_roles' => ['Assistant Commissioner'],
         ],
     ];
 

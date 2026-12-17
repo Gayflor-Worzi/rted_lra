@@ -133,11 +133,11 @@ export default function Bills() {
                 <th className="py-2 pr-3">Penalty</th>
                 <th className="py-2 pr-3">Total Due</th>
                 <th className="py-2 pr-3">Outstanding</th>
-                <th className="py-2 pr-3">Case</th>
-                <th className="py-2 pr-3">Pay</th>
+                <th className="py-2 pr-3">Logged Date</th>
                 <th className="py-2 pr-3">Logged by</th>
                 <th className="py-2 pr-3">Assigned to</th>
-                <th className="py-2 pr-3">Logged</th>
+                <th className="py-2 pr-3">Status</th>
+                <th className="py-2 pr-3">Case</th>
               </tr>
             </thead>
             <tbody>
@@ -166,11 +166,11 @@ export default function Bills() {
                   <td className="py-2.5 pr-3">{fmtMoney(b.penalty_charged)}</td>
                   <td className="py-2.5 pr-3 font-semibold">{fmtMoney(b.total_tax_due)}</td>
                   <td className="py-2.5 pr-3">{fmtMoney(b.outstanding_balance)}</td>
-                  <td className="py-2.5 pr-3"><Badge tone={billCaseTone(b.case_status)}>{b.case_status}</Badge></td>
-                  <td className="py-2.5 pr-3"><Badge>{b.payment_status}</Badge></td>
+                  <td className="py-2.5 pr-3 text-slate-400">{fmtDate(b.date_logged)}</td>
                   <td className="py-2.5 pr-3 text-slate-500">{b.account_staff || '—'}</td>
                   <td className="py-2.5 pr-3 text-slate-500">{b.enforcement_officer || '—'}</td>
-                  <td className="py-2.5 pr-3 text-slate-400">{fmtDate(b.date_logged)}</td>
+                  <td className="py-2.5 pr-3"><Badge>{b.payment_status}</Badge></td>
+                  <td className="py-2.5 pr-3"><Badge tone={billCaseTone(b.case_status)}>{b.case_status}</Badge></td>
                 </tr>
               ))}
             </tbody>

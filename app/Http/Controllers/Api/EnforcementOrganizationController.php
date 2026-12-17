@@ -18,18 +18,39 @@ class EnforcementOrganizationController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        abort_unless($user->hasAnyPermission([
+        $staffRosterRole = in_array($user->role?->name, ['Account Manager', 'Valuation Manager'], true);
+        $hasOrganizationPermission = $user->hasAnyPermission([
             'enforcement.org.manage',
             'enforcement.org.recommend',
             'enforcement.org.review',
-        ]), 403, 'Missing Enforcement organization permission.');
+        ]);
+        abort_unless(
+            $hasOrganizationPermission || ($staffRosterRole && $user->canPermission('staff.view')),
+            403,
+            'Missing organization or staff roster permission.'
+        );
 
-        return response()->json(['data' => $this->organization->index($user)]);
+        $pagination = $request->validate([
+            'page' => ['sometimes', 'integer', 'min:1', 'max:5000'],
+            'membership_page' => ['sometimes', 'integer', 'min:1', 'max:5000'],
+        ]);
+
+        return response()->json(['data' => $this->organization->index(
+            $user,
+            (int) ($pagination['page'] ?? 1),
+            (int) ($pagination['membership_page'] ?? 1),
+        )]);
     }
 
     public function store(Request $request)
     {
         $user = $request->user();
+        abort_unless(
+            $user->isSystemAdministrator()
+                || in_array($user->role?->name, ['Enforcement Manager', 'Enforcement Supervisor'], true),
+            403,
+            'Only authorized Enforcement organization managers may submit changes.'
+        );
         abort_unless($user->hasAnyPermission(['enforcement.org.manage', 'enforcement.org.recommend']), 403);
 
         $data = $request->all();
@@ -47,18 +68,29 @@ class EnforcementOrganizationController extends Controller
                 'id' => $recommendation->id,
                 'change_type' => $recommendation->change_type,
                 'status' => $recommendation->status,
+                'status_label' => $recommendation->status === 'pending'
+                    ? (isset($recommendation->payload['approval_category']) ? 'Pending AC Approval' : 'Pending Manager Review')
+                    : 'Approved',
                 'submitted_at' => $recommendation->submitted_at?->toISOString(),
             ],
             'message' => $recommendation->status === 'approved'
-                ? 'Organization change applied by the Enforcement Manager.'
-                : 'Organization change submitted for review.',
+                ? 'Organization change applied and recorded.'
+                : (isset($recommendation->payload['approval_category'])
+                    ? 'Request submitted successfully. Pending AC Approval.'
+                    : 'Request submitted successfully. Pending Manager Review.'),
         ], 201);
     }
 
     public function approve(Request $request, EnforcementOrgRecommendation $recommendation)
     {
-        abort_unless($request->user()->hasAnyPermission(['enforcement.org.manage', 'enforcement.org.review']), 403);
-        $result = $this->organization->approve($request->user(), $recommendation);
+        $user = $request->user();
+        abort_unless(
+            $user->isSystemAdministrator()
+                || in_array($user->role?->name, ['Enforcement Manager', 'Assistant Commissioner'], true),
+            403
+        );
+        abort_unless($user->hasAnyPermission(['enforcement.org.manage', 'enforcement.org.review']), 403);
+        $result = $this->organization->approve($user, $recommendation);
 
         return response()->json([
             'data' => [
@@ -73,9 +105,15 @@ class EnforcementOrganizationController extends Controller
 
     public function reject(Request $request, EnforcementOrgRecommendation $recommendation)
     {
-        abort_unless($request->user()->hasAnyPermission(['enforcement.org.manage', 'enforcement.org.review']), 403);
+        $user = $request->user();
+        abort_unless(
+            $user->isSystemAdministrator()
+                || in_array($user->role?->name, ['Enforcement Manager', 'Assistant Commissioner'], true),
+            403
+        );
+        abort_unless($user->hasAnyPermission(['enforcement.org.manage', 'enforcement.org.review']), 403);
         $data = $request->validate(['notes' => ['required', 'string', 'max:2000']]);
-        $result = $this->organization->reject($request->user(), $recommendation, $data['notes']);
+        $result = $this->organization->reject($user, $recommendation, $data['notes']);
 
         return response()->json([
             'data' => [

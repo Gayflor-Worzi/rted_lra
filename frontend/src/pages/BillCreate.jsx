@@ -13,8 +13,10 @@ const F = ({ label, required, children }) => (
 
 export default function BillCreate({ onClose, onCreated }) {
   const { user } = useAuth()
-  const canAssignBill = ['Enforcement Manager', 'System Administrator'].includes(user?.role)
+  const canAssignBill = ['Account & Records Officer', 'System Administrator'].includes(user?.role)
   const [users, setUsers] = useState([])
+  const [officersLoading, setOfficersLoading] = useState(false)
+  const [officersError, setOfficersError] = useState('')
   const [err, setErr] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
@@ -42,9 +44,15 @@ export default function BillCreate({ onClose, onCreated }) {
 
   useEffect(() => {
     if (!canAssignBill) return
-    api.get('/lookup/enforcement-officers')
+    setOfficersLoading(true)
+    setOfficersError('')
+    api.get('/lookup/enforcement-officers', { params: { bill_lodging: true } })
       .then((r) => setUsers(unwrap(r).data || []))
-      .catch(() => { setUsers([]) })
+      .catch((error) => {
+        setUsers([])
+        setOfficersError(errMsg(error, 'Could not load eligible Enforcement Officers.'))
+      })
+      .finally(() => setOfficersLoading(false))
   }, [canAssignBill])
 
   const set = (k) => (e) => {
@@ -125,16 +133,23 @@ export default function BillCreate({ onClose, onCreated }) {
                 <F label="Property ID" required><Input className="w-full" value={form.property_id} onChange={set('property_id')} placeholder="e.g. 103458" required /></F>
                 <F label="TIN" required><Input className="w-full" value={form.tin} onChange={set('tin')} required /></F>
                 {canAssignBill && <F label="Direct assignment to officer"><select className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white" value={form.assigned_enforcement_officer_id} onChange={setOfficer}>
+                  {officersLoading && <option value="">Loading eligible officers…</option>}
                   <option value="">Walk-in / leave for enforcement queue</option>
                   {users.map((u) => <option key={u.id} value={u.id}>{u.full_name} ({u.staff_id})</option>)}
-                </select></F>}
+                </select>
+                {officersError
+                  ? <div className="mt-1 text-xs text-red-600">{officersError}</div>
+                  : !officersLoading && users.length === 0
+                    ? <div className="mt-1 text-xs text-amber-600">No eligible Enforcement Officers are currently available.</div>
+                    : null}
+                </F>}
               </div>
             </Card>
 
             <Card className="!p-0 shadow-none border border-slate-100">
               <div className="text-xs font-semibold text-slate-500 px-4 pt-4 uppercase tracking-wider">Property &amp; taxpayer</div>
               <div className="grid sm:grid-cols-2 gap-4 p-4">
-                <F label="Taxpayer name" required><Input className="w-full" value={form.taxpayer_name} onChange={set('taxpayer_name')} required /></F>
+                <F label="Taxpayer Full name" required><Input className="w-full" value={form.taxpayer_name} onChange={set('taxpayer_name')} required /></F>
                 <F label="Property address" required><Input className="w-full" value={form.property_address} onChange={set('property_address')} required /></F>
                 <F label="Classification"><select className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white" value={form.property_classification} onChange={set('property_classification')}>
                   <option value="">Select classification…</option>

@@ -11,10 +11,12 @@ use App\Models\PaymentVerification;
 use App\Models\PropertyBill;
 use App\Models\PropertyDiscovery;
 use App\Models\Task;
+use App\Models\TaskEngagement;
 use App\Models\User;
 use App\Services\BillScopeService;
+use App\Services\ReportPdfExporter;
+use App\Services\XlsxReportExporter;
 use App\Traits\SafeCsv;
-use Barryvdh\DomPDF\Facade\Pdf;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
@@ -46,7 +48,7 @@ class OfficerDashboardController extends Controller
     public const ENF_ROLES = ['Enforcement Officer'];
 
     /** Enforcement workflow stages derived from the bill case status. */
-    public const ENF_STAGE_BILLS = "(CASE WHEN case_status IN ('Logged','Awaiting Assignment') THEN 'Queued' WHEN case_status IN ('Assigned','Out for Delivery','Delivered') THEN 'Field / Delivery' WHEN case_status IN ('Payment Follow-up','Under Verification') THEN 'Payment Follow-up' WHEN case_status = '30-Day Warning' THEN '30-Day Reminder' WHEN case_status IN ('72-Hour Warning','Escalated') THEN '72-Hour Demand / Escalated' WHEN case_status IN ('Resolved','Closed') THEN 'Completed' ELSE case_status END)";
+    public const ENF_STAGE_BILLS = "(CASE WHEN case_status IN ('Logged','Awaiting Assignment') THEN 'Queued' WHEN case_status IN ('Assigned','Out for Delivery','Delivered') THEN 'Field / Delivery' WHEN case_status IN ('Payment Follow-up','Under Verification') THEN 'Payment Follow-up' WHEN case_status = '30-Day Warning' THEN '30-Day Reminder' WHEN case_status IN ('72-Hour Warning','Escalated','Referred to Legal') THEN '72-Hour Demand / Escalated' WHEN case_status IN ('Resolved','Closed') THEN 'Completed' ELSE case_status END)";
 
     public const ENF_STAGE_ORDER = ['Queued', 'Field / Delivery', 'Payment Follow-up', '30-Day Reminder', '72-Hour Demand / Escalated', 'Completed'];
 
@@ -55,9 +57,9 @@ class OfficerDashboardController extends Controller
      * stage" chart and used for chart/KPI drill-downs. Distinct from the
      * bucket stage used by the register's stage filter.
      */
-    public const ENF_STAGE_GRANULAR = "(CASE WHEN case_status IN ('Logged','Awaiting Assignment','Assigned') THEN 'Assigned' WHEN case_status = 'Out for Delivery' THEN 'Out for Delivery' WHEN case_status = 'Delivered' THEN 'Delivered' WHEN case_status IN ('Payment Follow-up','Under Verification') THEN 'Payment Follow-up' WHEN case_status = '30-Day Warning' THEN '30-Day Reminder' WHEN case_status = '72-Hour Warning' THEN '72-Hour Demand' WHEN case_status = 'Escalated' THEN 'Escalated' WHEN case_status IN ('Resolved','Closed') THEN 'Completed' ELSE case_status END)";
+    public const ENF_STAGE_GRANULAR = "(CASE WHEN case_status IN ('Logged','Awaiting Assignment','Assigned') THEN 'Assigned' WHEN case_status = 'Out for Delivery' THEN 'Out for Delivery' WHEN case_status = 'Delivered' THEN 'Delivered' WHEN case_status IN ('Payment Follow-up','Under Verification') THEN 'Payment Follow-up' WHEN case_status = '30-Day Warning' THEN '30-Day Reminder' WHEN case_status = '72-Hour Warning' THEN '72-Hour Demand' WHEN case_status = 'Escalated' THEN 'Escalated' WHEN case_status = 'Referred to Legal' THEN 'Referred to Legal' WHEN case_status IN ('Resolved','Closed') THEN 'Completed' ELSE case_status END)";
 
-    public const ENF_STAGE_GRANULAR_ORDER = ['Assigned', 'Out for Delivery', 'Delivered', 'Payment Follow-up', '30-Day Reminder', '72-Hour Demand', 'Escalated', 'Completed'];
+    public const ENF_STAGE_GRANULAR_ORDER = ['Assigned', 'Out for Delivery', 'Delivered', 'Payment Follow-up', '30-Day Reminder', '72-Hour Demand', 'Escalated', 'Referred to Legal', 'Completed'];
 
     /* ------------------------------------------------------------------ */
     /*  Endpoints */
@@ -72,44 +74,110 @@ class OfficerDashboardController extends Controller
         return response()->json(['data' => $this->build($request, $user, $type)]);
     }
 
-    public function export(Request $request)
+    public function export(Request $request, XlsxReportExporter $xlsx, ReportPdfExporter $pdf)
     {
         $user = $request->user();
         $type = $this->typeFor($user);
         abort_unless($type, 403, 'This dashboard is only available to Account & Records Officers and Enforcement Officers.');
 
         $format = $request->query('format', 'csv');
-        abort_unless(in_array($format, ['csv', 'pdf'], true), 422, 'format must be csv or pdf.');
+        abort_unless(in_array($format, ['csv', 'pdf', 'xlsx'], true), 422, 'format must be csv, pdf, or xlsx.');
 
-        $summary = $this->build($request, $user, $type);
+        $summary = $this->build($request, $user, $type, true);
 
         $typeLabel = $type === 'enforcement' ? 'Enforcement Officer' : 'Account & Records Officer';
         $label = 'RETD '.$typeLabel.' Dashboard';
-        $filename = 'retd_'.$type.'_officer_dashboard_'.date('Ymd_His').'.'.$format;
+        $filename = 'RETD_'.ucwords($type).'_Officer_Report_'.($summary['meta']['range']['start'] ?: 'all')
+            .'_to_'.($summary['meta']['range']['end'] ?: 'all').'.'.$format;
 
         $filterContext = $this->filterContext($request);
 
         if ($format === 'csv') {
-            $csv = $this->toCsv($label, $summary, $user, $filterContext);
+            $csv = $this->csvDocument(
+                $summary['records']['columns'],
+                array_map(fn ($row) => $row['cells'], $summary['records']['rows'])
+            );
 
             return response($csv)
                 ->header('Content-Type', 'text/csv; charset=UTF-8')
                 ->header('Content-Disposition', "attachment; filename=\"{$filename}\"");
         }
 
-        $html = $this->toPdfHtml($label, $summary, $user, $filterContext);
+        if ($format === 'xlsx') {
+            $summaryRows = [
+                ['Report', $label],
+                ['Reporting period', $summary['meta']['range']['start'].' to '.$summary['meta']['range']['end']],
+                ['Generated by', $user->full_name ?? 'System'],
+                ['Applied filters', $filterContext],
+                [],
+                ['KPI', 'Value'],
+            ];
+            foreach ($summary['kpis'] as $kpi) {
+                $summaryRows[] = [$kpi['label'], $kpi['value']];
+            }
 
-        return Pdf::setOption('isPhpEnabled', true)
-            ->loadHTML($html)
-            ->setPaper('a4', $summary['meta']['wide'] ? 'landscape' : 'portrait')
-            ->download($filename);
+            return $xlsx->download($filename, [
+                ['name' => 'Summary', 'header_row' => 6, 'rows' => $summaryRows],
+                ['name' => 'Distribution', 'rows' => array_merge(
+                    [['Stage', 'Count']],
+                    array_map(fn ($row) => [$row['label'], $row['value']], $summary['bar']['data'])
+                ), 'chart' => [
+                    'title' => 'Workload Distribution',
+                    'category_column' => 0,
+                    'data_columns' => [1],
+                ]],
+                ['name' => 'Payment Breakdown', 'rows' => array_merge(
+                    [['Payment Status', 'Count']],
+                    array_map(fn ($row) => [$row['label'], $row['value']], $summary['pie']['data'])
+                ), 'chart' => [
+                    'title' => 'Payment Status Breakdown',
+                    'category_column' => 0,
+                    'data_columns' => [1],
+                ]],
+                ['name' => 'Detailed Records', 'rows' => array_merge(
+                    [$summary['records']['columns']],
+                    array_map(fn ($row) => $row['cells'], $summary['records']['rows'])
+                )],
+            ]);
+        }
+
+        return $pdf->download([
+            'title' => $label,
+            'description' => $summary['meta']['officer']['role'] ?? '',
+            'period' => $summary['meta']['range']['start'].' to '.$summary['meta']['range']['end'],
+            'filters' => $filterContext,
+            'prepared_by' => $user->full_name ?? 'System',
+            'kpis' => array_map(fn ($kpi) => [
+                'label' => $kpi['label'],
+                'value' => $kpi['value'],
+                'money' => $kpi['money'] ?? false,
+            ], $summary['kpis']),
+            'sections' => [
+                [
+                    'title' => 'Distribution',
+                    'headers' => ['Stage', 'Count'],
+                    'rows' => array_map(fn ($row) => [$row['label'], $row['value']], $summary['bar']['data']),
+                ],
+                [
+                    'title' => 'Payment Status Breakdown',
+                    'headers' => ['Payment Status', 'Count'],
+                    'rows' => array_map(fn ($row) => [$row['label'], $row['value']], $summary['pie']['data']),
+                ],
+                [
+                    'title' => 'Detailed Records',
+                    'headers' => $summary['records']['columns'],
+                    'rows' => array_map(fn ($row) => $row['cells'], $summary['records']['rows']),
+                    'record_count' => $summary['records']['total'],
+                ],
+            ],
+        ], $filename, $summary['meta']['wide'] ? 'landscape' : 'portrait');
     }
 
     /* ------------------------------------------------------------------ */
     /*  Payload builder */
     /* ------------------------------------------------------------------ */
 
-    private function build(Request $request, User $user, string $type): array
+    private function build(Request $request, User $user, string $type, bool $forExport = false): array
     {
         $query = $this->baseQuery($user);
         $this->applyStatusFilters($request, $type, $query);
@@ -124,7 +192,7 @@ class OfficerDashboardController extends Controller
         $pie = $this->buildPie((clone $query));
         $kpis = $this->buildKpis($type, $user, (clone $query), $query->pluck('id')->all());
         $queues = $this->buildQueues($type, $user, (clone $query), $query->pluck('id')->all());
-        $records = $this->buildRecords($request, $type, $user, (clone $query));
+        $records = $this->buildRecords($request, $type, $user, (clone $query), $forExport);
 
         return [
             'meta' => [
@@ -575,7 +643,10 @@ class OfficerDashboardController extends Controller
 
         $visits = 0;
         if ($scopedIds !== []) {
-            $visits = EnforcementVisit::query()->whereIn('bill_id', $scopedIds)->count();
+            $visits = EnforcementVisit::query()
+                ->whereIn('bill_id', $scopedIds)
+                ->whereHas('engagement', fn ($query) => $query->where('engagement_type', TaskEngagement::TYPE_PHYSICAL_VISIT))
+                ->count();
         }
 
         return [
@@ -584,7 +655,7 @@ class OfficerDashboardController extends Controller
             ['key' => 'payment_followups', 'label' => 'Payment follow-ups', 'value' => (clone $query)->whereIn('case_status', $followups)->count(), 'tone' => 'amber', 'route' => '/enforcement'],
             ['key' => 'notices', 'label' => 'Notices / reminders', 'value' => (clone $query)->whereIn('case_status', $notices)->count(), 'tone' => 'amber', 'route' => '/enforcement'],
             ['key' => 'escalations', 'label' => 'Escalated cases', 'value' => (clone $query)->where('case_status', 'Escalated')->count(), 'tone' => 'red', 'route' => '/enforcement'],
-            ['key' => 'field_visits', 'label' => 'Field visits', 'value' => $visits, 'tone' => 'green', 'route' => '/enforcement'],
+            ['key' => 'field_visits', 'label' => 'Classified physical visits', 'value' => $visits, 'tone' => 'green', 'route' => '/enforcement'],
         ];
     }
 
@@ -592,28 +663,34 @@ class OfficerDashboardController extends Controller
     /*  Records */
     /* ------------------------------------------------------------------ */
 
-    private function buildRecords(Request $request, string $type, User $user, Builder $query): array
+    private function buildRecords(Request $request, string $type, User $user, Builder $query, bool $forExport = false): array
     {
         $this->applyDrill($type, $query, $request, $user);
 
         $perPage = max(1, min(50, (int) $request->query('per_page', 10)));
-        $rows = $query->orderBy('date_logged', 'desc')->orderByDesc('id')->paginate($perPage)->withQueryString();
+        $query->orderBy('date_logged', 'desc')->orderByDesc('id');
+        $rows = $forExport ? $query->get() : $query->paginate($perPage)->withQueryString();
 
-        $bills = $rows->getCollection();
+        $bills = $forExport ? $rows : $rows->getCollection();
 
-        // Batch-associated task/visit data for the visible page (no N+1).
-        $activeTasks = $type === 'enforcement' ? $this->activeTaskMap($bills, $user) : [];
-        $lastVisits = $type === 'enforcement' ? $this->lastVisitMap($bills) : [];
+        $activeTasks = [];
+        $lastVisits = [];
+        if ($type === 'enforcement') {
+            foreach ($bills->chunk(500) as $billBatch) {
+                $activeTasks += $this->activeTaskMap($billBatch, $user);
+                $lastVisits += $this->lastVisitMap($billBatch);
+            }
+        }
 
         [$columns, $transform] = $this->recordShape($type, $activeTasks, $lastVisits);
 
         return [
             'columns' => $columns,
             'rows' => $bills->map(fn ($b) => $transform($b))->values()->toArray(),
-            'total' => $rows->total(),
-            'per_page' => $rows->perPage(),
-            'current_page' => $rows->currentPage(),
-            'last_page' => $rows->lastPage(),
+            'total' => $forExport ? $rows->count() : $rows->total(),
+            'per_page' => $forExport ? $rows->count() : $rows->perPage(),
+            'current_page' => $forExport ? 1 : $rows->currentPage(),
+            'last_page' => $forExport ? 1 : $rows->lastPage(),
         ];
     }
 
@@ -827,8 +904,8 @@ class OfficerDashboardController extends Controller
                         $b->tin ?? '—',
                         $b->taxpayer_name ?? '—',
                         $b->property_address ?? '—',
-                        number_format((float) $b->total_tax_due, 2),
-                        number_format((float) $b->outstanding_balance, 2),
+                        (float) $b->total_tax_due,
+                        (float) $b->outstanding_balance,
                         $b->payment_status ?? '—',
                         $this->stageLabel($b->case_status),
                         ($task['due'] ?? $b->final_notice_date?->toDateString() ?? $b->thirty_day_notice_date?->toDateString() ?? '—'),
@@ -851,8 +928,8 @@ class OfficerDashboardController extends Controller
                     $b->taxpayer_name ?? '—',
                     $b->tin ?? '—',
                     $b->property_classification ?? '—',
-                    number_format((float) $b->total_tax_due, 2),
-                    number_format((float) $b->outstanding_balance, 2),
+                    (float) $b->total_tax_due,
+                    (float) $b->outstanding_balance,
                     $b->payment_status ?? '—',
                     $b->case_status ?? '—',
                     $b->relationLoaded('accountStaff') ? ($b->accountStaff?->full_name ?? '—') : '—',
@@ -879,6 +956,7 @@ class OfficerDashboardController extends Controller
             '30-Day Warning' => '30-Day Reminder',
             '72-Hour Warning' => '72-Hour Demand / Escalated',
             'Escalated' => '72-Hour Demand / Escalated',
+            'Referred to Legal' => '72-Hour Demand / Escalated',
             'Resolved' => 'Completed',
             'Closed' => 'Completed',
         ];

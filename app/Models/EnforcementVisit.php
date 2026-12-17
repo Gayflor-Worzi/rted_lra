@@ -39,6 +39,7 @@ class EnforcementVisit extends Model
         'visit_reference',
         'task_id',
         'bill_id',
+        'engagement_id',
         'document_number',
         'property_id',
         'officer_id',
@@ -104,5 +105,10 @@ class EnforcementVisit extends Model
     public function photos(): HasMany
     {
         return $this->hasMany(EvidencePhoto::class, 'visit_id');
+    }
+
+    public function engagement(): BelongsTo
+    {
+        return $this->belongsTo(TaskEngagement::class, 'engagement_id');
     }
 }

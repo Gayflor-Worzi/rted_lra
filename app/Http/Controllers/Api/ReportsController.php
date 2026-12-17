@@ -13,11 +13,16 @@ use App\Models\User;
 use App\Models\Valuation;
 use App\Services\AssignmentEligibilityService;
 use App\Services\BillScopeService;
+use App\Services\EnforcementTaskScopeService;
 use App\Services\ManagementPerformanceService;
+use App\Services\PropertyRecordAccess;
+use App\Services\ReportPdfExporter;
+use App\Services\SectionWorkspaceService;
+use App\Services\XlsxReportExporter;
 use App\Traits\SafeCsv;
 use App\Traits\ScopeDateFilter;
-use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
 /**
  * Operational reports — bills, collections, enforcement, valuations, tasks.
@@ -27,16 +32,77 @@ class ReportsController extends Controller
     use SafeCsv;
     use ScopeDateFilter;
 
+    private const REPORT_SORT_COLUMNS = [
+        'bills' => [
+            'property_id' => 'property_bills.property_id',
+            'tin' => 'property_bills.tin',
+            'document_number' => 'property_bills.document_number',
+            'taxpayer_name' => 'property_bills.taxpayer_name',
+            'total_tax_due' => 'property_bills.total_tax_due',
+            'payment_status' => 'property_bills.payment_status',
+            'recipient_type' => 'property_bills.recipient_type',
+            'case_status' => 'property_bills.case_status',
+            'date_logged' => 'property_bills.date_logged',
+        ],
+        'collections' => [
+            'document_number' => 'payments.document_number',
+            'amount' => 'payments.amount',
+            'payment_period' => 'payments.payment_period',
+            'receipt_number' => 'payments.receipt_number',
+            'verified_at' => 'payments.verified_at',
+        ],
+        'enforcement' => [
+            'task_reference' => 'tasks.task_reference',
+            'task_type' => 'tasks.task_type',
+            'status' => 'tasks.status',
+            'due_date' => 'tasks.due_date',
+            'created_at' => 'tasks.created_at',
+        ],
+        'valuations' => [
+            'valuation_reference' => 'valuations.valuation_reference',
+            'property_id' => 'valuations.property_id',
+            'owner_name' => 'valuations.owner_name',
+            'status' => 'valuations.status',
+            'assessed_value' => 'valuations.assessed_value',
+            'annual_tax' => 'valuations.annual_tax',
+            'created_at' => 'valuations.created_at',
+        ],
+        'discoveries' => [
+            'discovery_reference' => 'property_discoveries.discovery_reference',
+            'property_id' => 'property_discoveries.property_id',
+            'tin' => 'property_discoveries.tin',
+            'owner_name' => 'property_discoveries.owner_name',
+            'property_classification' => 'property_discoveries.property_classification',
+            'value_declaration_type' => 'property_discoveries.value_declaration_type',
+            'decision_path' => 'property_discoveries.decision_path',
+            'status' => 'property_discoveries.status',
+            'discovery_date' => 'property_discoveries.discovery_date',
+        ],
+        'payment-queue' => [
+            'property_id' => 'payment_verifications.property_id',
+            'tin' => 'payment_verifications.tin',
+            'document_number' => 'payment_verifications.document_number',
+            'receipt_number' => 'payment_verifications.receipt_number',
+            'amount_claimed' => 'payment_verifications.amount_claimed',
+            'match_status' => 'payment_verifications.match_status',
+            'verification_status' => 'payment_verifications.verification_status',
+            'created_at' => 'payment_verifications.created_at',
+        ],
+    ];
+
     public function bills(Request $request)
     {
         $user = $request->user();
         abort_unless($user->canPermission('reports.view'), 403, 'Missing permission: reports.view');
+        $perPage = $this->validatedPerPage($request);
 
         $query = PropertyBill::query();
         $this->applyDateFilter($request, $query, 'date_logged');
         $this->applyReportFilters($request, $query, 'bills');
 
-        $rows = $query->orderBy('tin')->orderByDesc('id')->paginate($request->query('per_page', 20))->withQueryString();
+        $rows = $query->orderBy('tin')->orderByDesc('id');
+        $this->applyReportSorting($rows, $request, 'bills');
+        $rows = $rows->paginate($perPage)->withQueryString();
 
         return response()->json(['data' => ['rows' => $rows]]);
     }
@@ -45,12 +111,15 @@ class ReportsController extends Controller
     {
         $user = $request->user();
         abort_unless($user->canPermission('reports.view'), 403, 'Missing permission: reports.view');
+        $perPage = $this->validatedPerPage($request);
 
         $query = Payment::query()->with('verifier:id,full_name');
         $this->applyDateFilter($request, $query, 'verified_at');
         $this->applyReportFilters($request, $query, 'collections');
 
-        $rows = $query->orderByDesc('id')->paginate($request->query('per_page', 20))->withQueryString();
+        $rows = $query->orderByDesc('id');
+        $this->applyReportSorting($rows, $request, 'collections');
+        $rows = $rows->paginate($perPage)->withQueryString();
         $rows->getCollection()->transform(fn ($p) => [
             'id' => $p->id,
             'property_id' => $p->bill?->property_id,
@@ -75,12 +144,17 @@ class ReportsController extends Controller
     {
         $user = $request->user();
         abort_unless($user->hasAnyPermission(['reports.view', 'enforcement.view_assignments']), 403, 'Missing permission.');
+        abort_unless(SectionWorkspaceService::canViewWorkspace($user, SectionWorkspaceService::ENFORCEMENT), 403, 'Enforcement report is outside your workspace.');
+        $perPage = $this->validatedPerPage($request);
 
         $query = Task::query()->with('assignedTo:id,full_name')->where('section', 'Enforcement');
+        app(EnforcementTaskScopeService::class)->apply($query, $user, true);
         $this->applyDateFilter($request, $query, 'created_at');
         $this->applyReportFilters($request, $query, 'enforcement');
 
-        $rows = $query->orderByDesc('id')->paginate($request->query('per_page', 20))->withQueryString();
+        $rows = $query->orderByDesc('id');
+        $this->applyReportSorting($rows, $request, 'enforcement');
+        $rows = $rows->paginate($perPage)->withQueryString();
         $rows->getCollection()->transform(fn ($t) => [
             'id' => $t->id,
             'property_id' => $t->bill?->property_id,
@@ -107,12 +181,15 @@ class ReportsController extends Controller
     {
         $user = $request->user();
         abort_unless($user->hasAnyPermission(['reports.view', 'valuation.view_history']), 403, 'Missing permission.');
+        $perPage = $this->validatedPerPage($request);
 
         $query = Valuation::query()->with('valuationOfficer:id,full_name');
         $this->applyDateFilter($request, $query, 'created_at');
         $this->applyReportFilters($request, $query, 'valuations');
 
-        $rows = $query->orderByDesc('id')->paginate($request->query('per_page', 20))->withQueryString();
+        $rows = $query->orderByDesc('id');
+        $this->applyReportSorting($rows, $request, 'valuations');
+        $rows = $rows->paginate($perPage)->withQueryString();
         $rows->getCollection()->transform(fn ($v) => [
             'id' => $v->id,
             'valuation_reference' => $v->valuation_reference,
@@ -132,12 +209,15 @@ class ReportsController extends Controller
     {
         $user = $request->user();
         abort_unless($user->hasAnyPermission(['reports.view', 'discovery.view', 'discovery.create']), 403, 'Missing permission: reports.view');
+        $perPage = $this->validatedPerPage($request);
 
         $query = PropertyDiscovery::query()->with('discoverer:id,full_name');
         $this->applyDateFilter($request, $query, 'discovery_date');
         $this->applyReportFilters($request, $query, 'discoveries');
 
-        $rows = $query->orderByDesc('id')->paginate($request->query('per_page', 20))->withQueryString();
+        $rows = $query->orderByDesc('id');
+        $this->applyReportSorting($rows, $request, 'discoveries');
+        $rows = $rows->paginate($perPage)->withQueryString();
         $rows->getCollection()->transform(fn ($d) => [
             'id' => $d->id,
             'discovery_reference' => $d->discovery_reference,
@@ -163,12 +243,15 @@ class ReportsController extends Controller
     {
         $user = $request->user();
         abort_unless($user->hasAnyPermission(['reports.view', 'payments.view_queue', 'payments.view_history']), 403, 'Missing permission.');
+        $perPage = $this->validatedPerPage($request);
 
         $query = PaymentVerification::query()->with('verifier:id,full_name');
         $this->applyDateFilter($request, $query, 'created_at');
         $this->applyReportFilters($request, $query, 'payment-queue');
 
-        $rows = $query->orderBy('tin')->orderByDesc('id')->paginate($request->query('per_page', 20))->withQueryString();
+        $rows = $query->orderBy('tin')->orderByDesc('id');
+        $this->applyReportSorting($rows, $request, 'payment-queue');
+        $rows = $rows->paginate($perPage)->withQueryString();
         $rows->getCollection()->transform(fn ($v) => [
             'id' => $v->id,
             'property_id' => $v->property_id,
@@ -188,10 +271,11 @@ class ReportsController extends Controller
     {
         $user = $request->user();
         abort_unless($user->canPermission('tasks.view_own'), 403, 'Missing permission: tasks.view_own');
+        $perPage = $this->validatedPerPage($request, 50);
 
         $rows = $this->myTaskQuery($request)
             ->orderByDesc('created_at')
-            ->paginate($request->query('per_page', 50))
+            ->paginate($perPage)
             ->withQueryString();
         $rows->getCollection()->transform(fn ($task) => [
             'id' => $task->id,
@@ -211,21 +295,53 @@ class ReportsController extends Controller
         abort_unless(! app(ManagementPerformanceService::class)->isManagementRole($request->user()), 403, 'Management roles use the management performance report.');
 
         $targets = $this->myPerformanceRows($request->user());
-        $targetTotal = array_sum(array_column($targets, 'target_value'));
-        $achievedTotal = array_sum(array_column($targets, 'achieved_value'));
+        $metricGroups = collect($targets)
+            ->groupBy(fn (array $target): string => json_encode([
+                $target['metric'],
+                trim((string) ($target['measurement_unit'] ?? '')) ?: null,
+            ], JSON_THROW_ON_ERROR))
+            ->map(function ($group): array {
+                $first = $group->first();
+                $calculated = $group->every(fn (array $target): bool => $target['calculation_status'] === 'calculated'
+                    && $target['achieved_value'] !== null);
+                $targetValue = round((float) $group->sum('target_value'), 2);
+                $achievedValue = $calculated ? round((float) $group->sum('achieved_value'), 2) : null;
+
+                return [
+                    'metric' => $first['metric'],
+                    'measurement_unit' => trim((string) ($first['measurement_unit'] ?? '')) ?: null,
+                    'targets_count' => $group->count(),
+                    'target_value' => $targetValue,
+                    'achieved_value' => $achievedValue,
+                    'completion_rate' => $achievedValue === null || $targetValue <= 0
+                        ? null
+                        : round(($achievedValue / $targetValue) * 100, 1),
+                    'calculation_status' => $calculated ? 'calculated' : 'unsupported',
+                    'verification_status' => $calculated ? 'verified' : 'unavailable',
+                ];
+            })
+            ->values();
+        $singleGroup = $metricGroups->count() === 1 ? $metricGroups->first() : null;
+        $targetsCount = count($targets);
 
         return response()->json(['data' => [
             'targets' => $targets,
             'overall' => [
-                'target_value' => round($targetTotal, 2),
-                'achieved_value' => round($achievedTotal, 2),
-                'completion_rate' => $targetTotal > 0 ? round(($achievedTotal / $targetTotal) * 100, 1) : null,
-                'targets_count' => count($targets),
+                'target_value' => $singleGroup['target_value'] ?? ($targetsCount === 0 ? 0.0 : null),
+                'achieved_value' => $singleGroup['achieved_value'] ?? ($targetsCount === 0 ? 0.0 : null),
+                'completion_rate' => $singleGroup['completion_rate'] ?? null,
+                'targets_count' => $targetsCount,
+                'calculation_status' => match (true) {
+                    $targetsCount === 0 => 'no_targets',
+                    $metricGroups->count() > 1 => 'grouped',
+                    default => $singleGroup['calculation_status'],
+                },
+                'metric_groups' => $metricGroups->all(),
             ],
         ]]);
     }
 
-    public function exportMyTasks(Request $request)
+    public function exportMyTasks(Request $request, XlsxReportExporter $xlsx, ReportPdfExporter $pdf)
     {
         $user = $request->user();
         abort_unless($user->canPermission('tasks.view_own'), 403, 'Missing permission: tasks.view_own');
@@ -246,10 +362,10 @@ class ReportsController extends Controller
             'Due Date' => null,
             'Created At' => null,
             'Completed At' => null,
-        ]), $rows, $request);
+        ]), $rows, $request, $xlsx, $pdf);
     }
 
-    public function exportMyPerformance(Request $request)
+    public function exportMyPerformance(Request $request, XlsxReportExporter $xlsx, ReportPdfExporter $pdf)
     {
         abort_unless(! app(ManagementPerformanceService::class)->isManagementRole($request->user()), 403, 'Management roles use the management performance report.');
 
@@ -257,7 +373,7 @@ class ReportsController extends Controller
             'Metric' => $target['metric'],
             'Target' => $target['target_value'],
             'Achieved' => $target['achieved_value'],
-            'Completion Rate' => $target['completion_rate'].'%',
+            'Completion Rate' => $target['completion_rate'],
             'Measurement Unit' => $target['measurement_unit'],
             'Frequency' => $target['frequency'],
             'Period' => $target['period'],
@@ -275,7 +391,7 @@ class ReportsController extends Controller
             'Period' => null,
             'Start Date' => null,
             'End Date' => null,
-        ]), $rows, $request);
+        ]), $rows, $request, $xlsx, $pdf);
     }
 
     public function managementPerformance(Request $request, ManagementPerformanceService $performance)
@@ -283,8 +399,12 @@ class ReportsController extends Controller
         return response()->json(['data' => $performance->summarize($request->user())]);
     }
 
-    public function exportManagementPerformance(Request $request, ManagementPerformanceService $performance)
-    {
+    public function exportManagementPerformance(
+        Request $request,
+        ManagementPerformanceService $performance,
+        XlsxReportExporter $xlsx,
+        ReportPdfExporter $pdf
+    ) {
         $summary = $performance->summarize($request->user());
         $rows = array_map(fn (array $period) => [
             'Metric' => $period['metric'],
@@ -293,7 +413,7 @@ class ReportsController extends Controller
             'Period End' => $period['end_date'],
             'Eligible Target' => $period['target_value'],
             'Eligible Achievement' => $period['achieved_value'],
-            'Achievement Rate' => $period['completion_rate'] === null ? 'Unavailable' : $period['completion_rate'].'%',
+            'Achievement Rate' => $period['completion_rate'] ?? 'Unavailable',
             'Contributing Staff' => $period['contributing_staff_count'],
             'Attribution Limited' => $period['attribution_limited'] ? 'Yes' : 'No',
         ], $summary['periods']);
@@ -312,7 +432,10 @@ class ReportsController extends Controller
                 'Attribution Limited' => null,
             ]),
             $rows,
-            $request
+            $request,
+            $xlsx,
+            $pdf,
+            [['label' => 'Reporting periods', 'value' => count($summary['periods'])]]
         );
     }
 
@@ -332,6 +455,33 @@ class ReportsController extends Controller
         return $query;
     }
 
+    private function validatedPerPage(Request $request, int $default = 20): int
+    {
+        $validated = $request->validate([
+            'page' => ['sometimes', 'integer', 'min:1'],
+            'per_page' => ['sometimes', 'integer', 'min:1', 'max:100'],
+        ]);
+
+        return (int) ($validated['per_page'] ?? $default);
+    }
+
+    private function applyReportSorting($query, Request $request, string $kind): void
+    {
+        $columns = self::REPORT_SORT_COLUMNS[$kind];
+        $validated = $request->validate([
+            'sort_by' => ['sometimes', 'required_with:sort_direction', 'string', Rule::in(array_keys($columns))],
+            'sort_direction' => ['sometimes', 'required_with:sort_by', Rule::in(['asc', 'desc'])],
+        ]);
+
+        if (! isset($validated['sort_by'])) {
+            return;
+        }
+
+        $query->reorder()
+            ->orderBy($columns[$validated['sort_by']], $validated['sort_direction'])
+            ->orderByDesc('id');
+    }
+
     private function myPerformanceRows(User $user): array
     {
         return StaffTarget::query()
@@ -342,7 +492,8 @@ class ReportsController extends Controller
             ->get()
             ->map(function (StaffTarget $target) {
                 [$start, $end] = $target->effectiveWindow();
-                $achieved = round($target->computeAchievedValue(), 2);
+                $supported = $target->isComputedMetric();
+                $achieved = $supported ? round($target->computeAchievedValue(), 2) : null;
                 $targetValue = (float) $target->target_value;
 
                 return [
@@ -350,7 +501,8 @@ class ReportsController extends Controller
                     'metric' => $target->metric,
                     'target_value' => $targetValue,
                     'achieved_value' => $achieved,
-                    'completion_rate' => $targetValue > 0 ? round(($achieved / $targetValue) * 100, 1) : 0,
+                    'completion_rate' => $supported && $targetValue > 0 ? round(($achieved / $targetValue) * 100, 1) : null,
+                    'calculation_status' => $supported ? 'calculated' : 'unsupported',
                     'measurement_unit' => $target->measurement_unit,
                     'frequency' => $target->frequency,
                     'period' => $target->period,
@@ -361,67 +513,132 @@ class ReportsController extends Controller
             ->all();
     }
 
-    private function downloadPersonalReport(string $title, array $headers, array $rows, Request $request)
-    {
+    private function downloadPersonalReport(
+        string $title,
+        array $headers,
+        array $rows,
+        Request $request,
+        XlsxReportExporter $xlsx,
+        ReportPdfExporter $pdf,
+        array $kpis = []
+    ) {
         $format = $request->query('format', 'csv');
-        abort_unless(in_array($format, ['csv', 'pdf'], true), 422, 'format must be csv or pdf.');
+        abort_unless(in_array($format, ['csv', 'pdf', 'xlsx'], true), 422, 'format must be csv, pdf, or xlsx.');
 
         $filename = 'retd_'.strtolower(str_replace(' ', '_', $title)).'_'.date('Ymd_His').'.'.$format;
         if ($format === 'csv') {
-            return response($this->toCsv($title, $headers, $rows, $request->user(), $request))
+            return response($this->csvDocument($headers, $rows))
                 ->header('Content-Type', 'text/csv; charset=UTF-8')
                 ->header('Content-Disposition', "attachment; filename=\"{$filename}\"");
         }
 
-        return Pdf::setOption('isPhpEnabled', false)
-            ->loadHTML($this->toPdfHtml($title, $headers, $rows, $request->user(), $request))
-            ->setPaper('a4', 'landscape')
-            ->download($filename);
+        if ($format === 'xlsx') {
+            return $xlsx->download($filename, [
+                ['name' => 'Summary', 'header_row' => 5, 'rows' => [
+                    ['Report', $title],
+                    ['Reporting period', $this->reportingPeriod($request)],
+                    ['Generated by', $request->user()->full_name ?? 'System'],
+                    [],
+                    ['KPI', 'Value'],
+                    ...array_map(fn ($kpi) => [$kpi['label'], $kpi['value']], $kpis),
+                ]],
+                ['name' => 'Details', 'rows' => array_merge([$headers], array_map('array_values', $rows))],
+            ]);
+        }
+
+        return $pdf->download([
+            'title' => $title,
+            'description' => 'Personal report',
+            'period' => $this->reportingPeriod($request),
+            'filters' => $this->filterContext($request),
+            'prepared_by' => $request->user()->full_name ?? 'System',
+            'kpis' => $kpis,
+            'sections' => [[
+                'title' => 'Detailed Records',
+                'headers' => $headers,
+                'rows' => array_map('array_values', $rows),
+                'record_count' => count($rows),
+            ]],
+        ], $filename, 'landscape');
     }
 
     /**
      * Titled CSV/PDF export that honours the same date filters as the lists.
      */
-    public function export(Request $request, string $kind)
+    public function export(Request $request, string $kind, XlsxReportExporter $xlsx, ReportPdfExporter $pdf)
     {
         $user = $request->user();
+        $canExport = $user->canPermission('reports.export');
 
         $guards = [
-            'bills' => fn () => abort_unless($user->hasAnyPermission(['reports.view', 'reports.export']), 403, 'Missing permission: reports.export'),
-            'collections' => fn () => abort_unless($user->hasAnyPermission(['reports.view', 'reports.export']), 403, 'Missing permission: reports.export'),
-            'enforcement' => fn () => abort_unless($user->hasAnyPermission(['reports.view', 'reports.export', 'enforcement.view_assignments']), 403, 'Missing permission.'),
-            'valuations' => fn () => abort_unless($user->hasAnyPermission(['reports.view', 'reports.export', 'valuation.view_history']), 403, 'Missing permission.'),
-            'discoveries' => fn () => abort_unless($user->hasAnyPermission(['reports.view', 'reports.export', 'discovery.view', 'discovery.create']), 403, 'Missing permission.'),
-            'payment-queue' => fn () => abort_unless($user->hasAnyPermission(['reports.view', 'reports.export', 'payments.view_queue', 'payments.view_history']), 403, 'Missing permission.'),
+            'bills' => fn () => abort_unless($canExport && $user->canPermission('reports.view'), 403, 'Missing report view or export permission.'),
+            'collections' => fn () => abort_unless($canExport && $user->canPermission('reports.view'), 403, 'Missing report view or export permission.'),
+            'enforcement' => fn () => abort_unless(
+                $canExport
+                    && $user->hasAnyPermission(['reports.view', 'enforcement.view_assignments'])
+                    && SectionWorkspaceService::canViewWorkspace($user, SectionWorkspaceService::ENFORCEMENT),
+                403,
+                'Missing report view or export permission.'
+            ),
+            'valuations' => fn () => abort_unless($canExport && $user->hasAnyPermission(['reports.view', 'valuation.view_history']), 403, 'Missing report view or export permission.'),
+            'discoveries' => fn () => abort_unless($canExport && $user->hasAnyPermission(['reports.view', 'discovery.view', 'discovery.create']), 403, 'Missing report view or export permission.'),
+            'payment-queue' => fn () => abort_unless($canExport && $user->hasAnyPermission(['reports.view', 'payments.view_queue', 'payments.view_history']), 403, 'Missing report view or export permission.'),
         ];
 
         abort_unless(isset($guards[$kind]), 422, 'Unknown report kind.');
         $guards[$kind]();
 
         $format = $request->query('format', 'csv');
-        abort_unless(in_array($format, ['csv', 'pdf'], true), 422, 'format must be csv or pdf.');
+        abort_unless(in_array($format, ['csv', 'pdf', 'xlsx'], true), 422, 'format must be csv, pdf, or xlsx.');
 
         [$title, $headers, $rows] = $this->dataset($kind, $request);
+        [$headers, $rows] = $this->applySelectedColumns($kind, $headers, $rows, $request);
         $kpis = $this->summarize($kind, $request);
 
-        $filename = 'retd_'.$kind.'_'.date('Ymd_His').'.'.$format;
+        $filename = $this->reportFilename($kind, $format, $request);
+
+        if ($format === 'xlsx') {
+            $summaryRows = [
+                ['Report', $title],
+                ['Reporting period', $this->reportingPeriod($request)],
+                ['Generated by', $user->full_name ?? 'System'],
+                [],
+                ['KPI', 'Value'],
+            ];
+            foreach ($kpis as $kpi) {
+                if ($kpi['label'] !== 'Generated by') {
+                    $summaryRows[] = [$kpi['label'], $kpi['value']];
+                }
+            }
+
+            return $xlsx->download($filename, [
+                ['name' => 'Summary', 'header_row' => 5, 'rows' => $summaryRows],
+                ['name' => 'Detailed Records', 'rows' => array_merge([$headers], array_map('array_values', $rows))],
+            ]);
+        }
 
         if ($format === 'csv') {
-            $csv = $this->toCsv($title, $headers, $rows, $user, $request, $kpis);
+            $csv = $this->csvDocument($headers, $rows);
 
             return response($csv)
                 ->header('Content-Type', 'text/csv; charset=UTF-8')
                 ->header('Content-Disposition', "attachment; filename=\"{$filename}\"");
         }
 
-        $html = $this->toPdfHtml($title, $headers, $rows, $user, $request, $kpis);
-
-        // PHP evaluation inside the PDF template is deliberately disabled: the
-        // filter context comes from raw query parameters and the worksheet
-        // contains taxpayer-supplied values, so the renderer must treat all of
-        // it as inert text. dompdf's page-number footer works without it.
-        return Pdf::setOption('isPhpEnabled', false)
-            ->loadHTML($html)->setPaper('a4', 'landscape')->download($filename);
+        return $pdf->download([
+            'title' => $title,
+            'description' => 'Operational register',
+            'period' => $this->reportingPeriod($request),
+            'filters' => $this->filterContext($request),
+            'prepared_by' => $user->full_name ?? 'System',
+            'kpis' => array_values(array_filter($kpis, fn ($kpi) => $kpi['label'] !== 'Generated by')),
+            'sections' => [[
+                'title' => 'Detailed Records',
+                'headers' => $headers,
+                'rows' => array_map('array_values', $rows),
+                'record_count' => count($rows),
+            ]],
+        ], $filename, 'landscape');
     }
 
     /**
@@ -441,52 +658,52 @@ class ReportsController extends Controller
             $query = PropertyBill::query();
             $this->applyDateFilter($request, $query, 'date_logged');
             $this->applyReportFilters($request, $query, 'bills');
-            $kpis[] = ['label' => 'Total bills', 'value' => (string) (clone $query)->count()];
-            $kpis[] = ['label' => 'Total tax due', 'value' => '$'.number_format((float) ($clone = clone $query)->sum('total_tax_due'), 2)];
-            $kpis[] = ['label' => 'Outstanding balance', 'value' => '$'.number_format((float) (clone $query)->sum('outstanding_balance'), 2)];
-            $kpis[] = ['label' => 'Paid', 'value' => (string) (clone $query)->where('payment_status', 'Paid')->count()];
-            $kpis[] = ['label' => 'Awaiting assignment', 'value' => (string) (clone $query)->where('case_status', 'Awaiting Assignment')->count()];
+            $kpis[] = ['label' => 'Total bills', 'value' => (clone $query)->count()];
+            $kpis[] = ['label' => 'Total tax due', 'value' => (float) ($clone = clone $query)->sum('total_tax_due')];
+            $kpis[] = ['label' => 'Outstanding balance', 'value' => (float) (clone $query)->sum('outstanding_balance')];
+            $kpis[] = ['label' => 'Paid', 'value' => (clone $query)->where('payment_status', 'Paid')->count()];
+            $kpis[] = ['label' => 'Awaiting assignment', 'value' => (clone $query)->where('case_status', 'Awaiting Assignment')->count()];
         } elseif ($kind === 'collections') {
             $query = Payment::query();
             $this->applyDateFilter($request, $query, 'verified_at');
             $this->applyReportFilters($request, $query, 'collections');
-            $kpis[] = ['label' => 'Verified amount', 'value' => '$'.number_format((float) (clone $query)->sum('amount'), 2)];
-            $kpis[] = ['label' => 'Records', 'value' => (string) (clone $query)->count()];
+            $kpis[] = ['label' => 'Verified amount', 'value' => (float) (clone $query)->sum('amount')];
+            $kpis[] = ['label' => 'Records', 'value' => (clone $query)->count()];
         } elseif ($kind === 'enforcement') {
             $query = Task::query()->where('section', 'Enforcement');
             $this->applyDateFilter($request, $query, 'created_at');
             $this->applyReportFilters($request, $query, 'enforcement');
-            $kpis[] = ['label' => 'Total tasks', 'value' => (string) (clone $query)->count()];
-            $kpis[] = ['label' => 'Assigned', 'value' => (string) (clone $query)->where('status', 'Assigned')->count()];
-            $kpis[] = ['label' => 'Delivered/settled', 'value' => (string) (clone $query)->whereIn('status', ['Delivered', 'Resolved', 'Closed'])->count()];
-            $kpis[] = ['label' => 'Escalated', 'value' => (string) (clone $query)->where('status', 'Escalated')->count()];
+            $kpis[] = ['label' => 'Total tasks', 'value' => (clone $query)->count()];
+            $kpis[] = ['label' => 'Assigned', 'value' => (clone $query)->where('status', 'Assigned')->count()];
+            $kpis[] = ['label' => 'Delivered/settled', 'value' => (clone $query)->whereIn('status', ['Delivered', 'Resolved', 'Closed'])->count()];
+            $kpis[] = ['label' => 'Escalated', 'value' => (clone $query)->where('status', 'Escalated')->count()];
         } elseif ($kind === 'valuations') {
             $query = Valuation::query();
             $this->applyDateFilter($request, $query, 'created_at');
             $this->applyReportFilters($request, $query, 'valuations');
-            $kpis[] = ['label' => 'Total valuations', 'value' => (string) (clone $query)->count()];
-            $kpis[] = ['label' => 'Assessed value', 'value' => '$'.number_format((float) (clone $query)->sum('assessed_value'), 2)];
-            $kpis[] = ['label' => 'In review', 'value' => (string) (clone $query)->whereIn('status', [Valuation::STATUS_SUBMITTED_TO_MANAGER, Valuation::STATUS_UNDER_MANAGER_REVIEW])->count()];
-            $kpis[] = ['label' => 'AC approval', 'value' => (string) (clone $query)->whereIn('status', [Valuation::STATUS_SUBMITTED_TO_AC, Valuation::STATUS_AWAITING_AC_APPROVAL])->count()];
+            $kpis[] = ['label' => 'Total valuations', 'value' => (clone $query)->count()];
+            $kpis[] = ['label' => 'Assessed value', 'value' => (float) (clone $query)->sum('assessed_value')];
+            $kpis[] = ['label' => 'In review', 'value' => (clone $query)->whereIn('status', [Valuation::STATUS_SUBMITTED_TO_MANAGER, Valuation::STATUS_UNDER_MANAGER_REVIEW])->count()];
+            $kpis[] = ['label' => 'AC approval', 'value' => (clone $query)->whereIn('status', [Valuation::STATUS_SUBMITTED_TO_AC, Valuation::STATUS_AWAITING_AC_APPROVAL])->count()];
         } elseif ($kind === 'discoveries') {
             $query = PropertyDiscovery::query();
             $this->applyDateFilter($request, $query, 'discovery_date');
             $this->applyReportFilters($request, $query, 'discoveries');
-            $kpis[] = ['label' => 'Total discoveries', 'value' => (string) (clone $query)->count()];
-            $kpis[] = ['label' => 'Self declared', 'value' => (string) (clone $query)->where('value_declaration_type', PropertyDiscovery::VALUE_DECLARATION_SELF_DECLARED)->count()];
-            $kpis[] = ['label' => 'Documentary', 'value' => (string) (clone $query)->where('value_declaration_type', PropertyDiscovery::VALUE_DECLARATION_DOCUMENTARY)->count()];
-            $kpis[] = ['label' => 'Valuation-required', 'value' => (string) (clone $query)->where('value_declaration_type', PropertyDiscovery::VALUE_DECLARATION_VALUATION)->count()];
-            $kpis[] = ['label' => 'Total declared value', 'value' => '$'.number_format((float) (clone $query)->whereNotNull('declared_assessed_value')->sum('declared_assessed_value'), 2)];
-            $kpis[] = ['label' => 'Requiring valuation', 'value' => (string) (clone $query)->where('decision_path', 'valuation')->whereIn('status', [PropertyDiscovery::STATUS_AWAITING_VALUATION, PropertyDiscovery::STATUS_REFERRED_VALUATION, PropertyDiscovery::STATUS_UNDER_VALUATION, PropertyDiscovery::STATUS_AWAITING_AC_APPROVAL])->count()];
-            $kpis[] = ['label' => 'Awaiting AC approval', 'value' => (string) (clone $query)->where('status', PropertyDiscovery::STATUS_AWAITING_AC_APPROVAL)->count()];
-            $kpis[] = ['label' => 'Registered', 'value' => (string) (clone $query)->whereNotNull('property_id')->where('property_id', '!=', '')->count()];
+            $kpis[] = ['label' => 'Total discoveries', 'value' => (clone $query)->count()];
+            $kpis[] = ['label' => 'Self declared', 'value' => (clone $query)->where('value_declaration_type', PropertyDiscovery::VALUE_DECLARATION_SELF_DECLARED)->count()];
+            $kpis[] = ['label' => 'Documentary', 'value' => (clone $query)->where('value_declaration_type', PropertyDiscovery::VALUE_DECLARATION_DOCUMENTARY)->count()];
+            $kpis[] = ['label' => 'Valuation-required', 'value' => (clone $query)->where('value_declaration_type', PropertyDiscovery::VALUE_DECLARATION_VALUATION)->count()];
+            $kpis[] = ['label' => 'Total declared value', 'value' => (float) (clone $query)->whereNotNull('declared_assessed_value')->sum('declared_assessed_value')];
+            $kpis[] = ['label' => 'Requiring valuation', 'value' => (clone $query)->where('decision_path', 'valuation')->whereIn('status', [PropertyDiscovery::STATUS_AWAITING_VALUATION, PropertyDiscovery::STATUS_REFERRED_VALUATION, PropertyDiscovery::STATUS_UNDER_VALUATION, PropertyDiscovery::STATUS_AWAITING_AC_APPROVAL])->count()];
+            $kpis[] = ['label' => 'Awaiting AC approval', 'value' => (clone $query)->where('status', PropertyDiscovery::STATUS_AWAITING_AC_APPROVAL)->count()];
+            $kpis[] = ['label' => 'Registered', 'value' => (clone $query)->whereNotNull('property_id')->where('property_id', '!=', '')->count()];
         } else {
             $query = PaymentVerification::query();
             $this->applyDateFilter($request, $query, 'created_at');
             $this->applyReportFilters($request, $query, 'payment-queue');
-            $kpis[] = ['label' => 'Pending', 'value' => (string) (clone $query)->where('verification_status', 'Pending')->count()];
-            $kpis[] = ['label' => 'Verified', 'value' => (string) (clone $query)->whereIn('verification_status', ['Verified', 'Confirmed'])->count()];
-            $kpis[] = ['label' => 'Amount claimed', 'value' => '$'.number_format((float) (clone $query)->sum('amount_claimed'), 2)];
+            $kpis[] = ['label' => 'Pending', 'value' => (clone $query)->where('verification_status', 'Pending')->count()];
+            $kpis[] = ['label' => 'Verified', 'value' => (clone $query)->whereIn('verification_status', ['Verified', 'Confirmed'])->count()];
+            $kpis[] = ['label' => 'Amount claimed', 'value' => (float) (clone $query)->sum('amount_claimed')];
         }
 
         return $kpis;
@@ -508,12 +725,14 @@ class ReportsController extends Controller
             $query = PropertyBill::query();
             $this->applyDateFilter($request, $query, 'date_logged');
             $this->applyReportFilters($request, $query, 'bills');
-            $rows = $query->orderBy('tin')->orderByDesc('id')->get()->map(fn ($b) => [
+            $query->orderBy('tin')->orderByDesc('id');
+            $this->applyReportSorting($query, $request, 'bills');
+            $rows = $query->get()->map(fn ($b) => [
                 'Property ID' => $b->property_id,
                 'TIN' => $b->tin,
                 'Reference' => $b->document_number ?? $b->bill_reference,
                 'Taxpayer' => $b->taxpayer_name ?? $b->owner_name ?? $b->owner_id,
-                'Total Due' => number_format((float) ($b->total_tax_due ?? 0), 2),
+                'Total Due' => (float) ($b->total_tax_due ?? 0),
                 'Payment Status' => $b->payment_status,
                 'Recipient Type' => $b->recipient_type,
                 'Status' => $b->case_status,
@@ -529,12 +748,13 @@ class ReportsController extends Controller
             $this->applyReportFilters($request, $query, 'collections');
             $query->orderBy(
                 \DB::raw('(SELECT `tin` FROM `property_bills` WHERE `property_bills`.`id` = `payments`.`bill_id` LIMIT 1)')
-            );
-            $rows = $query->orderByDesc('id')->get()->map(fn ($p) => [
+            )->orderByDesc('id');
+            $this->applyReportSorting($query, $request, 'collections');
+            $rows = $query->get()->map(fn ($p) => [
                 'Property ID' => $p->bill?->property_id,
                 'TIN' => $p->bill?->tin,
                 'Document #' => $p->document_number,
-                'Amount' => number_format((float) $p->amount, 2),
+                'Amount' => (float) $p->amount,
                 'Payment Period' => $p->payment_period,
                 'Receipt #' => $p->receipt_number,
                 'Verified By' => $p->relationLoaded('verifier') ? $p->verifier?->full_name : null,
@@ -551,6 +771,7 @@ class ReportsController extends Controller
             $query->orderBy(
                 \DB::raw('(SELECT `tin` FROM `property_bills` WHERE `property_bills`.`id` = `tasks`.`reference_id` LIMIT 1)')
             );
+            $this->applyReportSorting($query, $request, 'enforcement');
             $rows = $query->get()->map(fn ($t) => [
                 'Property ID' => $t->bill?->property_id,
                 'TIN' => $t->bill?->tin,
@@ -569,13 +790,15 @@ class ReportsController extends Controller
             $query = Valuation::query()->with('valuationOfficer:id,full_name');
             $this->applyDateFilter($request, $query, 'created_at');
             $this->applyReportFilters($request, $query, 'valuations');
-            $rows = $query->orderByDesc('id')->get()->map(fn ($v) => [
+            $query->orderByDesc('id');
+            $this->applyReportSorting($query, $request, 'valuations');
+            $rows = $query->get()->map(fn ($v) => [
                 'Reference' => $v->valuation_reference,
                 'Property ID' => $v->property_id,
                 'Owner' => $v->owner_name,
                 'Status' => $v->status,
-                'Assessed Value' => number_format((float) $v->assessed_value, 2),
-                'Annual Tax' => number_format((float) $v->annual_tax, 2),
+                'Assessed Value' => (float) $v->assessed_value,
+                'Annual Tax' => (float) $v->annual_tax,
                 'Officer' => $v->relationLoaded('valuationOfficer') ? $v->valuationOfficer?->full_name : null,
                 'Created At' => $v->created_at?->toISOString(),
             ])->toArray();
@@ -587,7 +810,9 @@ class ReportsController extends Controller
             $query = PropertyDiscovery::query()->with('discoverer:id,full_name');
             $this->applyDateFilter($request, $query, 'discovery_date');
             $this->applyReportFilters($request, $query, 'discoveries');
-            $rows = $query->orderByDesc('id')->get()->map(fn ($d) => [
+            $query->orderByDesc('id');
+            $this->applyReportSorting($query, $request, 'discoveries');
+            $rows = $query->get()->map(fn ($d) => [
                 'Reference' => $d->discovery_reference,
                 'Property ID' => $d->property_id ?: '— (unregistered)',
                 'TIN' => $d->tin ?: '—',
@@ -610,12 +835,14 @@ class ReportsController extends Controller
         $query = PaymentVerification::query()->with('verifier:id,full_name');
         $this->applyDateFilter($request, $query, 'created_at');
         $this->applyReportFilters($request, $query, 'payment-queue');
-        $rows = $query->orderBy('tin')->orderByDesc('id')->get()->map(fn ($v) => [
+        $query->orderBy('tin')->orderByDesc('id');
+        $this->applyReportSorting($query, $request, 'payment-queue');
+        $rows = $query->get()->map(fn ($v) => [
             'Property ID' => $v->property_id,
             'TIN' => $v->tin,
             'Document #' => $v->document_number,
             'Receipt #' => $v->receipt_number,
-            'Amount Claimed' => number_format((float) $v->amount_claimed, 2),
+            'Amount Claimed' => (float) $v->amount_claimed,
             'Match Status' => $v->match_status,
             'Verification Status' => $v->verification_status,
             'Verified By' => $v->relationLoaded('verifier') ? $v->verifier?->full_name : null,
@@ -654,10 +881,7 @@ class ReportsController extends Controller
                 return;
 
             case 'enforcement':
-                $query->where(function ($q) use ($billIds) {
-                    $q->where('reference_type', '!=', 'property_bill')
-                        ->orWhereIn('reference_id', $billIds);
-                });
+                app(EnforcementTaskScopeService::class)->apply($query, $user, true);
 
                 return;
 
@@ -673,7 +897,7 @@ class ReportsController extends Controller
                 return;
 
             case 'discoveries':
-                $query->whereIn('discovered_by', $this->staffIdsFor($user));
+                app(PropertyRecordAccess::class)->scopeDiscoveries($query, $user);
 
                 return;
         }
@@ -685,11 +909,11 @@ class ReportsController extends Controller
         $scope = $user->scopeLevel();
 
         if ($scope === 'section') {
-            return User::where('section_id', $user->section_id)->where('is_active', true)->pluck('id')->all();
+            return User::where('section_id', $user->section_id)->pluck('id')->all();
         }
 
         if ($scope === 'team') {
-            return User::where('supervisor_id', $user->id)->where('is_active', true)->pluck('id')->all();
+            return app(EnforcementTaskScopeService::class)->memberIdsFor($user);
         }
 
         return [$user->id];
@@ -747,12 +971,141 @@ class ReportsController extends Controller
         }
     }
 
+    private function applySelectedColumns(string $kind, array $headers, array $rows, Request $request): array
+    {
+        $columns = [
+            'bills' => [
+                'property_id' => 'Property ID', 'tin' => 'TIN', 'document_number' => 'Reference',
+                'taxpayer_name' => 'Taxpayer', 'total_tax_due' => 'Total Due', 'payment_status' => 'Payment Status',
+                'recipient_type' => 'Recipient Type', 'case_status' => 'Status', 'date_logged' => 'Date Logged',
+            ],
+            'collections' => [
+                'property_id' => 'Property ID', 'tin' => 'TIN', 'document_number' => 'Document #',
+                'amount' => 'Amount', 'payment_period' => 'Payment Period', 'receipt_number' => 'Receipt #',
+                'verified_by' => 'Verified By', 'verified_at' => 'Verified At',
+            ],
+            'enforcement' => [
+                'property_id' => 'Property ID', 'tin' => 'TIN', 'task_reference' => 'Reference',
+                'task_type' => 'Type', 'status' => 'Status', 'assigned_to' => 'Assigned To',
+                'due_date' => 'Due Date', 'created_at' => 'Created At',
+            ],
+            'valuations' => [
+                'valuation_reference' => 'Reference', 'property_id' => 'Property ID', 'owner_name' => 'Owner',
+                'status' => 'Status', 'assessed_value' => 'Assessed Value', 'annual_tax' => 'Annual Tax',
+                'valuation_officer' => 'Officer', 'created_at' => 'Created At',
+            ],
+            'discoveries' => [
+                'discovery_reference' => 'Reference', 'property_id' => 'Property ID', 'tin' => 'TIN',
+                'owner_name' => 'Owner', 'property_address' => 'Address', 'property_classification' => 'Classification',
+                'value_declaration_type' => 'Value Declaration', 'declared_assessed_value' => 'Declared / Assessed',
+                'documentary_value' => 'Documentary', 'official_assessed_value' => 'Official Assessed',
+                'decision_path' => 'Path', 'status' => 'Status', 'discovered_by' => 'Discovered By',
+                'discovery_date' => 'Date',
+            ],
+            'payment-queue' => [
+                'property_id' => 'Property ID', 'tin' => 'TIN', 'document_number' => 'Document #',
+                'receipt_number' => 'Receipt #', 'amount_claimed' => 'Amount Claimed', 'match_status' => 'Match Status',
+                'verification_status' => 'Verification Status', 'verified_by' => 'Verified By', 'created_at' => 'Created At',
+            ],
+        ][$kind];
+
+        $selected = $request->query('columns');
+        if ($selected === null) {
+            return [$headers, $rows];
+        }
+
+        $request->validate([
+            'columns' => ['required', 'array', 'min:1'],
+            'columns.*' => ['required', 'string', Rule::in(array_keys($columns))],
+        ]);
+        $selectedLabels = array_intersect_key($columns, array_flip($selected));
+        $selectedHeaders = array_values($selectedLabels);
+        $filteredRows = array_map(
+            fn (array $row) => array_intersect_key($row, array_flip($selectedHeaders)),
+            $rows
+        );
+
+        return [$selectedHeaders, $filteredRows];
+    }
+
+    private function reportingPeriod(Request $request): string
+    {
+        if ($request->filled('start_date') || $request->filled('end_date')) {
+            return ($request->query('start_date') ?: 'Beginning')
+                .' to '.($request->query('end_date') ?: 'Present');
+        }
+
+        if ($request->filled('date')) {
+            return (string) $request->query('date');
+        }
+
+        if ($request->filled('quarter')) {
+            return strtoupper((string) $request->query('quarter')).' '.$request->query('year', now()->year);
+        }
+
+        if ($request->filled('month')) {
+            return (string) $request->query('month');
+        }
+
+        if ($request->filled('year')) {
+            return (string) $request->query('year');
+        }
+
+        $presets = [
+            'today' => 'Today',
+            'this_week' => 'This week',
+            'last_7_days' => 'Last 7 days',
+            'last_30_days' => 'Last 30 days',
+            'this_month' => 'This month',
+            'quarter' => 'Current quarter',
+            'previous_quarter' => 'Previous quarter',
+            'yearly' => 'Current year',
+            'previous_year' => 'Previous year',
+        ];
+
+        return $presets[$request->query('filter')] ?? 'All available records';
+    }
+
+    private function reportFilename(string $kind, string $format, Request $request): string
+    {
+        $period = $request->query('start_date') && $request->query('end_date')
+            ? $request->query('start_date').'_to_'.$request->query('end_date')
+            : ($request->query('date') ?: $request->query('filter') ?: date('Y-m-d'));
+        $safePeriod = preg_replace('/[^A-Za-z0-9_-]/', '_', $period);
+
+        return 'RETD_'.ucwords(str_replace('-', '_', $kind)).'_Report_'.$safePeriod.'.'.$format;
+    }
+
     private function filterContext(Request $request): string
     {
         $parts = [];
-        foreach (['filter', 'date', 'month', 'quarter', 'year', 'start_date', 'end_date', 'status', 'case_status', 'payment_status', 'recipient_type', 'logged_by', 'assigned_to', 'verified_by', 'assigned_to_id', 'valuation_officer', 'verification_status', 'match_status', 'decision_path', 'discovered_by', 'property_classification', 'value_declaration_type'] as $key) {
+        $labels = [
+            'filter' => 'Period preset',
+            'date' => 'Date',
+            'month' => 'Month',
+            'quarter' => 'Quarter',
+            'year' => 'Year',
+            'start_date' => 'From',
+            'end_date' => 'To',
+            'status' => 'Status',
+            'case_status' => 'Case status',
+            'payment_status' => 'Payment status',
+            'recipient_type' => 'Recipient type',
+            'logged_by' => 'Logged by',
+            'assigned_to' => 'Assigned to',
+            'verified_by' => 'Verified by',
+            'assigned_to_id' => 'Assigned to',
+            'valuation_officer' => 'Valuation officer',
+            'verification_status' => 'Verification status',
+            'match_status' => 'Match status',
+            'decision_path' => 'Decision path',
+            'discovered_by' => 'Discovered by',
+            'property_classification' => 'Property classification',
+            'value_declaration_type' => 'Value declaration',
+        ];
+        foreach ($labels as $key => $label) {
             if ($request->filled($key)) {
-                $parts[] = "{$key}={$request->query($key)}";
+                $parts[] = "{$label}: {$request->query($key)}";
             }
         }
 

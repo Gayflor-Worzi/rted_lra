@@ -101,11 +101,17 @@ class DiscoveryPresenter
             'legacy_photos' => $d->relationLoaded('photos')
                 ? $d->photos->map(fn ($ph) => [
                     'id' => $ph->id,
+                    'source_type' => 'evidence_photo',
+                    'parent_record_type' => 'discovery',
+                    'parent_record_id' => $d->id,
                     'photo_reference' => $ph->photo_reference,
                     'photo_type' => $ph->photo_type,
                     'mime' => $ph->mime,
+                    'size_bytes' => $ph->size_bytes,
                     'captured_at' => $ph->captured_at?->toISOString(),
+                    'updated_at' => $ph->updated_at?->toISOString(),
                     'url' => '/api/v1/evidence/photos/'.$ph->id.'/download',
+                    'download_url' => '/api/v1/evidence/photos/'.$ph->id.'/download',
                 ])->values()
                 : null,
             'evidence_count' => $d->relationLoaded('evidence') ? $d->evidence->count() : null,
@@ -116,11 +122,17 @@ class DiscoveryPresenter
             'evidence' => $d->relationLoaded('evidence')
                 ? $d->evidence->map(fn ($ev) => [
                     'id' => $ev->id,
+                    'source_type' => 'property_discovery_evidence',
+                    'discovery_id' => $d->id,
+                    'parent_record_type' => 'discovery',
+                    'parent_record_id' => $d->id,
                     'evidence_type' => $ev->evidence_type,
                     'sequence_no' => $ev->sequence_no,
                     'original_name' => $ev->original_name,
                     'mime_type' => $ev->mime_type,
                     'size_bytes' => $ev->size_bytes,
+                    'uploaded_at' => $ev->created_at?->toISOString(),
+                    'updated_at' => $ev->updated_at?->toISOString(),
                     'capture_source' => $ev->capture_source,
                     'captured_at' => $ev->captured_at?->toISOString(),
                     'captured_by' => $ev->captured_by,

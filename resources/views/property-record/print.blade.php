@@ -27,7 +27,7 @@
             width: 297mm;
             min-height: 210mm;
             margin: 0 auto;
-            padding: 11mm 11mm 16mm 11mm;
+            padding: 8mm 8mm 12mm 8mm;
             background: #ffffff;
             box-shadow: 0 2px 18px rgba(15, 23, 42, .28);
         }
@@ -47,7 +47,7 @@
             display: flex;
             align-items: center;
             gap: 10px;
-            margin: -11mm -11mm 6mm;
+            margin: -8mm -8mm 4mm;
             padding: 10px 14px;
             background: #0f172a;
             color: #e2e8f0;

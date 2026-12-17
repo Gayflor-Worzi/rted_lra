@@ -111,8 +111,7 @@ export default function Valuations() {
   useEffect(() => { if (pathV) { setErr(null); loadPV() } }, [pathV]) // eslint-disable-line
 
   useEffect(() => {
-    // Assignable lookup rather than /users, which is gated on staff.view and so
-    // returned nothing for the officers who actually do this work.
+    // The assignable lookup applies server-side permission and scope checks.
     Promise.all([
       api.get('/lookup/assignable', { params: { task_type: 'Account & Record Processing' } }),
       api.get('/lookup/assignable', { params: { task_type: 'Enforcement Visit' } }),
@@ -604,8 +603,10 @@ function ValuationForm({ onClose, onSaved, initial }) {
   }
 
   const totalValue = totalAssessedValue(desc)
-  const annualTaxPreview = Number(form.reassessed_value || 0) && Number(form.applicable_tax_rate || 0) > 0
-    ? Number(form.reassessed_value) * Number(form.applicable_tax_rate) / 100
+  const residential = String(form.property_classification || '').trim().toLowerCase() === 'residential'
+  const applicableTaxRate = residential ? 0.25 : Number(form.applicable_tax_rate || 0)
+  const annualTaxPreview = Number(form.reassessed_value || 0) && applicableTaxRate > 0
+    ? Number(form.reassessed_value) * applicableTaxRate / 100
     : 0
   const taxPayablePreview = annualTaxPreview + (Number(form.other_amounts) || 0)
 
@@ -697,7 +698,7 @@ function ValuationForm({ onClose, onSaved, initial }) {
           assessment_date: form.assessment_date || undefined,
           declared_value: form.declared_value || undefined,
           reassessed_value: form.reassessed_value || undefined,
-          applicable_tax_rate: form.applicable_tax_rate || undefined,
+          applicable_tax_rate: applicableTaxRate > 0 ? applicableTaxRate : undefined,
           other_amounts: form.other_amounts || undefined,
           gps_coordinate: form.gps_coordinate || undefined,
           remarks: form.remarks || undefined,
@@ -722,7 +723,7 @@ function ValuationForm({ onClose, onSaved, initial }) {
           assessment_date: form.assessment_date || undefined,
           declared_value: form.declared_value || undefined,
           reassessed_value: form.reassessed_value || undefined,
-          applicable_tax_rate: form.applicable_tax_rate || undefined,
+          applicable_tax_rate: applicableTaxRate > 0 ? applicableTaxRate : undefined,
           other_amounts: form.other_amounts || undefined,
           gps_coordinate: form.gps_coordinate || undefined,
           remarks: form.remarks || undefined,
@@ -828,7 +829,7 @@ function ValuationForm({ onClose, onSaved, initial }) {
                 <F label="Assessment date"><Input className="w-full" type="date" value={form.assessment_date} onChange={set('assessment_date')} /></F>
                 <F label="Declared value (US$)"><Input className="w-full" type="number" step="any" min="0" value={form.declared_value} onChange={set('declared_value')} /></F>
                 <F label="Reassessed value (US$)"><Input className="w-full" type="number" step="any" min="0" value={form.reassessed_value} onChange={set('reassessed_value')} /></F>
-                <F label="Applicable tax rate (%)"><Input className="w-full" type="number" step="any" min="0" value={form.applicable_tax_rate} onChange={set('applicable_tax_rate')} placeholder="e.g. 1.5, 0.025, 3.5" /></F>
+                <F label="Applicable tax rate (%)"><Input className="w-full" type="number" step="any" min="0" value={residential ? '0.25' : form.applicable_tax_rate} onChange={set('applicable_tax_rate')} readOnly={residential} placeholder={residential ? 'Fixed at 0.25%' : 'e.g. 1.5, 0.25, 3.5'} /></F>
                 <F label="Other amounts (US$)"><Input className="w-full" type="number" step="any" min="0" value={form.other_amounts} onChange={set('other_amounts')} /></F>
                 <F label="GPS coordinate">
                   <div className="flex gap-2">
@@ -885,7 +886,7 @@ function ValuationForm({ onClose, onSaved, initial }) {
                         </div>
                       )}
                       <div>
-                        <F label={land ? 'Market value / lot (US$)' : 'TAR rate (US$)'} required><Input className="w-full" type="number" step="any" min="0" value={r.tar} onChange={setRow(i)('tar')} placeholder={land ? 'e.g. 5000' : 'e.g. 1.5, 0.025'} /></F>
+                        <F label={land ? 'Market value / lot (US$)' : 'TAR rate (US$)'} required><Input className="w-full" type="number" step="any" min="0" value={r.tar} onChange={setRow(i)('tar')} placeholder={land ? 'e.g. 5000' : 'e.g. 1.5, 0.25'} /></F>
                       </div>
                       <div>
                         <F label={land ? 'Lots (#)' : 'Quantity (#)'} required><Input className="w-full" type="number" step="1" min="1" value={r.quantity} onChange={setRow(i)('quantity')} /></F>
@@ -922,7 +923,7 @@ function ValuationForm({ onClose, onSaved, initial }) {
                   <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">Total assessed value</span>
                   <span className="text-lg font-bold text-navy-800 tabular-nums">{fmtMoney(totalValue)}</span>
                   {Number(form.reassessed_value) > 0 && (
-                    <span>Reassessed {fmtMoney(form.reassessed_value)} @ {form.applicable_tax_rate || 0}% <span className="font-bold text-navy-800">{fmtMoney(annualTaxPreview)}</span></span>
+                    <span>Reassessed {fmtMoney(form.reassessed_value)} @ {applicableTaxRate}% <span className="font-bold text-navy-800">{fmtMoney(annualTaxPreview)}</span></span>
                   )}
                   <span>Total tax payable preview <span className="font-bold text-brand-500">{fmtMoney(taxPayablePreview)}</span></span>
                 </div>

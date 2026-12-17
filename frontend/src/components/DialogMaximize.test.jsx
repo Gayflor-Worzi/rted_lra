@@ -160,4 +160,52 @@ describe('DialogMaximize', () => {
     })
     expect(submitCount).toBe(0)
   })
+
+  it('places maximize beside report actions and close in the flex header group', async () => {
+    let printCount = 0
+    let pdfCount = 0
+    let closeCount = 0
+    const header = document.createElement('div')
+    header.className = 'flex'
+    header.getBoundingClientRect = () => rect(240, panel.hasAttribute('data-retd-dialog-maximized') ? 16 : 150, 600, 60)
+    const title = document.createElement('div')
+    title.textContent = 'Report title'
+    const actions = document.createElement('div')
+    actions.className = 'flex'
+    actions.getBoundingClientRect = () => rect(500, panel.hasAttribute('data-retd-dialog-maximized') ? 24 : 158, 330, 40)
+
+    const addAction = (label, action) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.setAttribute('aria-label', label)
+      button.textContent = label
+      button.getBoundingClientRect = () => rect(500, panel.hasAttribute('data-retd-dialog-maximized') ? 24 : 158, 60, 36)
+      button.addEventListener('click', action)
+      actions.append(button)
+      return button
+    }
+
+    const print = addAction('Print', () => { printCount += 1 })
+    const pdf = addAction('PDF', () => { pdfCount += 1 })
+    const close = addAction('Close dialog', () => { closeCount += 1 })
+    header.append(title, actions)
+    act(() => panel.prepend(header))
+    await settle()
+
+    const maximize = document.querySelector('[aria-label="Maximize dialog"]')
+    expect(maximize).not.toBeNull()
+    expect(maximize.parentElement.parentElement).toBe(actions)
+    expect(Array.from(actions.children)).toEqual([print, pdf, maximize.parentElement, close])
+
+    act(() => print.click())
+    act(() => pdf.click())
+    expect(printCount).toBe(1)
+    expect(pdfCount).toBe(1)
+
+    clickControl('Maximize dialog')
+    await settle()
+    expect(document.querySelector('[aria-label="Restore dialog size"]')?.parentElement.parentElement).toBe(actions)
+    act(() => close.click())
+    expect(closeCount).toBe(1)
+  })
 })

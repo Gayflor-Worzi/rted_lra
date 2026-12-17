@@ -5,9 +5,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import NetInfo from '@react-native-community/netinfo'
 import { useSync } from '../sync'
 import { useAuth } from '../auth'
-import { getDb, outboxUnsolved, outboxFailed, outboxSynced, outboxDelete } from '../db'
+import { getDb, outboxUnsolved, outboxFailed, outboxSynced, outboxDelete, outboxHasDependents } from '../db'
 import { theme } from '../theme'
 import { BrandHeader, Card, Empty, Btn } from '../components'
+import { outboxStatusLabel } from '../outboxStatus.mjs'
 
 const KIND_META = {
   visit: { icon: '📋', label: 'Enforcement Visit', tone: theme.colors.primary },
@@ -40,7 +41,7 @@ const STATUS_LABEL = { pending: 'Pending Sync', syncing: 'Syncing', synced: 'Syn
 
 function statusLabel(item) {
   if (item.kind === 'receipt' && item.status === 'synced') return 'Submitted to Server'
-  return STATUS_LABEL[item.status] || item.status
+  return outboxStatusLabel(item.status, item.last_error) || STATUS_LABEL[item.status] || item.status
 }
 
 function statusTone(item) {
@@ -54,8 +55,16 @@ function fmtTime(t) {
   return s.replace('T', ' ')
 }
 
+function formatBytes(bytes) {
+  const value = Number(bytes)
+  if (!Number.isFinite(value) || value <= 0) return '0 B'
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
 export default function OutboxScreen() {
-  const { counts, pending, syncing, processOutbox, retryRow } = useSync()
+  const { counts, pending, syncing, workspaceStatus, processOutbox, retryRow } = useSync()
   const { user } = useAuth()
   const userId = user?.id == null ? null : String(user.id)
   const userIdRef = useRef(userId)
@@ -92,13 +101,36 @@ export default function OutboxScreen() {
     })()
   }, [pending, processOutbox]))
 
-  const remove = (item) => {
+  const remove = async (item) => {
+    if (userIdRef.current !== String(item.owner_user_id)) return
+    try {
+      if (await outboxHasDependents(item.id, userIdRef.current)) {
+        Alert.alert(
+          'Attached records still queued',
+          'Remove the dependent evidence or other attached records first. This submission will remain queued until its dependent records are removed.',
+        )
+        return
+      }
+    } catch (error) {
+      Alert.alert('Could not check attached records', error?.message || 'The queued submission was not removed.')
+      return
+    }
     Alert.alert('Remove pending entry?', 'The local record will be deleted. If it was not yet received by the server it will be lost.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Remove', style: 'destructive', onPress: async () => {
         if (userIdRef.current !== String(item.owner_user_id)) return
-        await outboxDelete(item.id, userIdRef.current)
-        await load()
+        try {
+          const deleted = await outboxDelete(item.id, userIdRef.current)
+          if (!deleted) {
+            Alert.alert(
+              'Attached records still queued',
+              'This submission has dependent records. Remove them first, then retry.',
+            )
+          }
+          await load()
+        } catch (error) {
+          Alert.alert('Could not remove queued record', error?.message || 'The queued submission was not removed.')
+        }
       } },
     ])
   }
@@ -113,7 +145,14 @@ export default function OutboxScreen() {
 
   return (
     <View style={s.container}>
-      <BrandHeader title="Sync" subtitle={pending > 0 ? `${pending} field records awaiting upload` : 'All field records synced to LRA'} />
+      <BrandHeader
+        title="Sync"
+        subtitle={pending > 0
+          ? `${pending} field records awaiting upload`
+          : workspaceStatus.status === 'successful'
+            ? 'All field records synced to LRA'
+            : 'Workspace synchronization needs attention'}
+      />
 
       {/* Summary chips */}
       <View style={s.summaryRow}>
@@ -129,6 +168,46 @@ export default function OutboxScreen() {
           </View>
         ))}
       </View>
+
+      <Card style={s.syncStatusCard}>
+        <Text style={s.syncStatusTitle}>Workspace synchronization</Text>
+        <Text style={s.syncStatusText}>
+          {workspaceStatus.status === 'in_progress' ? 'In progress' : workspaceStatus.status === 'successful' ? 'Successful' : workspaceStatus.status === 'partial' ? 'Partially successful' : workspaceStatus.status === 'failed' ? 'Failed' : 'Not synchronized'}
+          {workspaceStatus.mode ? ` · ${workspaceStatus.mode}` : ''}
+          {' · '}Records downloaded {workspaceStatus.downloaded || 0}
+        </Text>
+        <Text style={s.syncStatusText}>Records uploaded this sync {workspaceStatus.uploaded || 0} · Failed this sync {workspaceStatus.failed || 0} · Pending {workspaceStatus.pending ?? pending}</Text>
+        <Text style={s.syncStatusText}>
+          Evidence files downloaded {workspaceStatus.evidenceFiles?.downloaded || 0}
+          {' · '}updated {workspaceStatus.evidenceFiles?.updated || 0}
+          {' · '}unchanged {workspaceStatus.evidenceFiles?.unchanged || 0}
+          {' · '}failed {workspaceStatus.evidenceFiles?.failed || 0}
+          {' · '}stored {workspaceStatus.evidenceFiles?.stored || 0}
+          {' · '}authorized {workspaceStatus.evidenceFiles?.available || 0}
+        </Text>
+        <Text style={s.syncStatusText}>
+          Evidence pending {workspaceStatus.evidenceFiles?.pending || 0}
+          {' · '}local storage {formatBytes(workspaceStatus.evidenceFiles?.storageBytes || 0)}
+        </Text>
+        {(workspaceStatus.evidenceFiles?.keyUnavailable > 0
+          || workspaceStatus.evidenceFiles?.migrationFailed > 0
+          || workspaceStatus.evidenceFiles?.corrupted > 0
+          || workspaceStatus.evidenceFiles?.cleanupPending > 0) ? (
+          <Text style={[s.syncStatusText, { color: theme.colors.danger }]}>
+            {workspaceStatus.evidenceFiles?.keyUnavailable > 0 ? `Key unavailable ${workspaceStatus.evidenceFiles.keyUnavailable} · ` : ''}
+            {workspaceStatus.evidenceFiles?.migrationFailed > 0 ? `Migration failed ${workspaceStatus.evidenceFiles.migrationFailed} · ` : ''}
+            {workspaceStatus.evidenceFiles?.corrupted > 0 ? `Corrupted ${workspaceStatus.evidenceFiles.corrupted} · ` : ''}
+            {workspaceStatus.evidenceFiles?.cleanupPending > 0 ? `Cleanup pending ${workspaceStatus.evidenceFiles.cleanupPending}` : ''}
+            {' · Reconnect or contact an authorized administrator.'}
+          </Text>
+        ) : null}
+        {workspaceStatus.evidenceFiles?.lastSuccess
+          ? <Text style={s.syncStatusText}>Last successful evidence synchronization {fmtTime(workspaceStatus.evidenceFiles.lastSuccess)}</Text>
+          : null}
+        <Text style={s.syncStatusText}>{workspaceStatus.conflicts == null ? 'Conflicts not tracked' : `Conflicts ${workspaceStatus.conflicts}`}</Text>
+        {workspaceStatus.lastSuccess ? <Text style={s.syncStatusText}>Last successful synchronization {fmtTime(workspaceStatus.lastSuccess)}</Text> : null}
+        {workspaceStatus.message ? <Text style={s.error}>✕ {workspaceStatus.message}</Text> : null}
+      </Card>
 
       {/* Filter chips */}
       <View style={s.filters}>
@@ -225,7 +304,12 @@ export default function OutboxScreen() {
         }
         ListFooterComponent={
           <View style={s.footer}>
-            <Btn tone={pending > 0 ? 'navy' : 'success'} label={pending > 0 ? `🔄 Sync All (${pending})` : '✓ Up to date'} onPress={() => processOutbox({ quiet: true })} loading={syncing} />
+            <Btn
+              tone={pending > 0 ? 'navy' : workspaceStatus.status === 'successful' ? 'success' : 'warning'}
+              label={pending > 0 ? `🔄 Sync All (${pending})` : workspaceStatus.status === 'successful' ? '✓ Up to date' : '↻ Retry Sync'}
+              onPress={() => processOutbox({ quiet: true })}
+              loading={syncing}
+            />
             <Text style={s.footerNote}>Offline records stay on this device with retries until the server confirms receipt. Replays are de-duplicated server-side.</Text>
           </View>
         }
@@ -246,6 +330,9 @@ function DetailRow({ label, value }) {
 const s = StyleSheet.create({
   container: { flex: 1, backgroundColor: theme.colors.bg },
   summaryRow: { flexDirection: 'row', paddingHorizontal: 16, paddingTop: 12 },
+  syncStatusCard: { marginHorizontal: 16, marginTop: 8, marginBottom: 0 },
+  syncStatusTitle: { fontSize: 13, fontWeight: '800', color: theme.colors.text },
+  syncStatusText: { fontSize: 11, color: theme.colors.textLight, marginTop: 4 },
   stat: { flex: 1, alignItems: 'center', backgroundColor: theme.colors.white, borderRadius: 12, paddingVertical: 10, marginRight: 8, borderWidth: 1, borderColor: theme.colors.border },
   statValue: { fontSize: 18, fontWeight: '800' },
   statLabel: { fontSize: 10, fontWeight: '700', color: theme.colors.textLight, marginTop: 2, textTransform: 'uppercase' },

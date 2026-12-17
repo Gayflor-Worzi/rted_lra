@@ -9,7 +9,7 @@ export default function AuditLogs() {
   const [page, setPage] = useState(1)
   const [action, setAction] = useState('')
   const [err, setErr] = useState(null)
-  const [dl, setDl] = useState(false)
+  const [dl, setDl] = useState('')
 
   const load = () => {
     setErr(null)
@@ -22,12 +22,12 @@ export default function AuditLogs() {
   const search = () => { setPage(1); load() }
   const clear = () => { setAction(''); setPage(1); setTimeout(load, 0) }
 
-  const download = async () => {
-    setErr(null); setDl(true)
+  const download = async (format) => {
+    setErr(null); setDl(format)
     try {
-      const r = await api.get('/audit-logs/export', { params: { action: action || undefined }, responseType: 'blob' })
+      const r = await api.get('/audit-logs/export', { params: { action: action || undefined, format }, responseType: 'blob' })
       const cd = (r.headers['content-disposition'] || '').match(/filename="?([^"]+)"?/)
-      const name = cd ? cd[1] : 'retd_audit.csv'
+      const name = cd ? cd[1] : `RETD_Audit_Records.${format}`
       const url = URL.createObjectURL(r.data)
       const a = document.createElement('a')
       a.href = url
@@ -48,7 +48,13 @@ export default function AuditLogs() {
   return (
     <div className="space-y-4">
       <PageTitle sub="Immutable, hash-chained trail of every recorded action."
-        right={can('audit.export') && <Btn tone="navy" onClick={download} disabled={dl}>{dl ? 'Exporting…' : 'Export CSV'}</Btn>}>
+        right={can('audit.export') && (
+          <div className="flex gap-2">
+            <Btn tone="navy" onClick={() => download('csv')} disabled={!!dl}>{dl === 'csv' ? 'Preparing…' : 'CSV'}</Btn>
+            <Btn onClick={() => download('pdf')} disabled={!!dl}>{dl === 'pdf' ? 'Preparing…' : 'PDF'}</Btn>
+            <Btn onClick={() => download('xlsx')} disabled={!!dl}>{dl === 'xlsx' ? 'Preparing…' : 'Excel'}</Btn>
+          </div>
+        )}>
         Audit Log
       </PageTitle>
 

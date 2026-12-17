@@ -20,7 +20,7 @@ import { Btn } from '../ui'
  *
  * @param {{ recordType: 'discovery' | 'valuation', recordId: number, label?: string }} props
  */
-export default function PropertyRecordExport({ recordType, recordId, label = 'record' }) {
+export default function PropertyRecordExport({ recordType, recordId, label = 'record', pdfLabel = 'PDF', printLabel = 'Print' }) {
   const { can } = useAuth()
   const [busy, setBusy] = useState(null)
   const [error, setError] = useState('')
@@ -119,10 +119,10 @@ export default function PropertyRecordExport({ recordType, recordId, label = 're
   return (
     <>
       <Btn tone="white" className="!px-2.5 !py-1 !text-xs" onClick={print} disabled={!!busy}>
-        {busy === 'print' ? 'Preparing…' : '🖨 Print'}
+        {busy === 'print' ? 'Preparing…' : `🖨 ${printLabel}`}
       </Btn>
       <Btn tone="white" className="!px-2.5 !py-1 !text-xs" onClick={download} disabled={!!busy}>
-        {busy === 'pdf' ? 'Downloading…' : '⬇ PDF'}
+        {busy === 'pdf' ? 'Downloading…' : `⬇ ${pdfLabel}`}
       </Btn>
       {error && <span className="text-[11px] text-red-600 max-w-[16rem] text-right">{error}</span>}
     </>

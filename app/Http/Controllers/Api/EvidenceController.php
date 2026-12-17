@@ -10,8 +10,11 @@ use App\Models\PropertyDiscovery;
 use App\Models\Task;
 use App\Models\User;
 use App\Models\Valuation;
+use App\Services\AssignmentEligibilityService;
 use App\Services\AuditService;
 use App\Services\BillScopeService;
+use App\Services\EnforcementTaskScopeService;
+use App\Services\PropertyRecordAccess;
 use App\Services\SyncService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -74,6 +77,7 @@ class EvidenceController extends Controller
         }
 
         $rows = $query->paginate($request->query('per_page', 20))->withQueryString();
+        $rows->getCollection()->each(fn (EvidencePhoto $photo) => $photo->makeHidden('file_path'));
 
         return response()->json(['data' => $rows]);
     }
@@ -120,6 +124,8 @@ class EvidenceController extends Controller
             abort(422, 'A file, data_uri or path is required.');
         }
 
+        $this->assertEvidenceReferencesInScope($data, $user);
+
         $filePath = null;
         $originalName = null;
         $mime = null;
@@ -153,18 +159,6 @@ class EvidenceController extends Controller
             $propertyId = $task?->reference_type === 'property_bill'
                 ? PropertyBill::find($task->reference_id)?->property_id
                 : null;
-        }
-
-        // Record-scope gate: uploads must be tied to records the officer owns.
-        if (! $this->isEvidenceManager($user)) {
-            $owned = (isset($data['task_id']) && Task::whereKey($data['task_id'])->where('assigned_to', $user->id)->exists())
-                || (isset($data['visit_id']) && EnforcementVisit::whereKey($data['visit_id'])->where('officer_id', $user->id)->exists())
-                || (isset($data['valuation_id']) && Valuation::whereKey($data['valuation_id'])->where('valuation_officer_id', $user->id)->exists())
-                || (isset($data['discovery_id']) && PropertyDiscovery::whereKey($data['discovery_id'])->where('discovered_by', $user->id)->exists());
-            if (! $owned && ! empty($data['bill_id'])) {
-                $owned = in_array((int) $data['bill_id'], $this->visibleBillIds($user) ?? [], true);
-            }
-            abort_unless($owned, 403, 'You can only attach evidence to records you own.');
         }
 
         // Keys must match the migration columns exactly.
@@ -207,7 +201,6 @@ class EvidenceController extends Controller
                 'id' => $photo->id,
                 'photo_reference' => $photo->photo_reference,
                 'photo_type' => $photo->photo_type,
-                'file_path' => $photo->file_path,
                 'gps_coordinate' => $photo->gps_coordinate,
                 'captured_at' => $photo->captured_at,
             ],
@@ -226,6 +219,7 @@ class EvidenceController extends Controller
         abort_unless($this->canViewPhoto($photo, $user), 403, 'Photo is outside your scope.');
 
         $photo->load('officer:id,full_name');
+        $photo->makeHidden('file_path');
 
         return response()->json(['data' => $photo]);
     }
@@ -233,7 +227,20 @@ class EvidenceController extends Controller
     public function download(Request $request, EvidencePhoto $photo)
     {
         $user = $request->user();
-        abort_unless($user->hasAnyPermission(['enforcement.upload_evidence', 'payments.verify', 'valuation.review', 'valuation.approve']), 403, 'Missing permission.');
+        // The same read-level permissions the workspace endpoint uses to decide
+        // which records (and therefore which evidence) a caller may receive.
+        // Record-level authorization is enforced by canViewPhoto() below.
+        abort_unless($user->hasAnyPermission([
+            'tasks.view_own', 'tasks.view_section', 'tasks.view_division', 'tasks.view_history',
+            'tasks.assign', 'enforcement.view_assignments',
+            'enforcement.record_visit', 'enforcement.upload_evidence',
+            'enforcement.bill_delivery', 'enforcement.visit', 'enforcement.payment_followup',
+            'bills.view', 'payments.verify', 'payments.claim',
+            'valuation.create', 'valuation.prepare', 'valuation.view_history',
+            'valuation.property_registration', 'valuation.review', 'valuation.approve',
+            'discovery.view', 'discovery.create', 'discovery.review', 'discovery.upload_photo',
+            'discovery.aarm_review', 'discovery.property_registration', 'me.respond',
+        ]), 403, 'Missing permission.');
         abort_unless($this->canViewPhoto($photo, $user), 403, 'Photo is outside your scope.');
 
         abort_unless(
@@ -251,28 +258,64 @@ class EvidenceController extends Controller
     /** Record-level evidence access: owner officer, their supervisor, or authorized scope. */
     private function canViewPhoto(EvidencePhoto $photo, User $user): bool
     {
-        // The recording officer always owns their photo.
+        // A user with a linked bill they're authorized for may view that photo.
+        $authorizedBills = $this->visibleBillIds($user);
+
+        $hasLinkedRecord = false;
+        $canViewLinkedRecord = false;
+
+        if ($photo->bill_id) {
+            $hasLinkedRecord = true;
+            $canViewLinkedRecord = $canViewLinkedRecord
+                || $authorizedBills === null
+                || in_array((int) $photo->bill_id, array_map('intval', $authorizedBills), true);
+        }
+
+        if ($photo->task_id) {
+            $hasLinkedRecord = true;
+            $task = Task::find($photo->task_id);
+            $canViewLinkedRecord = $canViewLinkedRecord || ($task && $this->canViewTask($task, $user));
+        }
+
+        if ($photo->visit_id) {
+            $hasLinkedRecord = true;
+            $canViewLinkedRecord = $canViewLinkedRecord || EnforcementVisit::query()
+                ->whereKey($photo->visit_id)
+                ->where('officer_id', $user->id)
+                ->exists();
+        }
+
+        if ($photo->valuation_id) {
+            $hasLinkedRecord = true;
+            $valuation = Valuation::find($photo->valuation_id);
+            $canViewLinkedRecord = $canViewLinkedRecord || ($valuation && (
+                $valuation->valuation_officer_id === $user->id
+                || Task::where('reference_type', 'valuation')->where('reference_id', $valuation->id)
+                    ->get()->contains(fn (Task $assignedTask) => $this->canViewTask($assignedTask, $user))
+            ));
+        }
+
+        if ($photo->discovery_id) {
+            $hasLinkedRecord = true;
+            $discovery = PropertyDiscovery::find($photo->discovery_id);
+            $canViewLinkedRecord = $canViewLinkedRecord || ($discovery && (
+                $discovery->discovered_by === $user->id
+                || $discovery->current_owner_id === $user->id
+                || Task::where('reference_type', 'property_discovery')->where('reference_id', $discovery->id)
+                    ->get()->contains(fn (Task $assignedTask) => $this->canViewTask($assignedTask, $user))
+            ));
+        }
+
+        if ($hasLinkedRecord) {
+            return $canViewLinkedRecord || $this->isEvidenceManager($user);
+        }
+
+        // Unlinked legacy evidence remains scoped to its recording officer/team.
         if ($photo->officer_id === $user->id) {
             return true;
         }
-
-        // A supervisor may view photos from their team.
         if ($user->scopeLevel() === 'team' && $photo->officer_id) {
             return User::where('id', $photo->officer_id)->where('supervisor_id', $user->id)->exists();
-        }
-
-        // A user with a linked bill they're authorized for may view that photo.
-        $authorizedBills = PropertyBill::where(function ($q) use ($user) {
-            $q->where('account_staff_id', $user->id);
-            if ($user->scopeLevel() === 'team') {
-                $q->orWhereIn('assigned_enforcement_officer_id', User::where('supervisor_id', $user->id)->where('is_active', true)->pluck('id')->all());
-            } elseif ($user->scopeLevel() === 'section') {
-                $q->orWhereIn('assigned_enforcement_officer_id', User::where('section_id', $user->section_id)->where('is_active', true)->pluck('id')->all());
-            }
-        })->pluck('id')->values()->all();
-
-        if ($photo->bill_id && in_array($photo->bill_id, $authorizedBills, true)) {
-            return true;
         }
 
         // Evidence managers (division/system) see everything.
@@ -281,6 +324,122 @@ class EvidenceController extends Controller
         }
 
         return false;
+    }
+
+    private function canViewTask(Task $task, User $user): bool
+    {
+        if (! AssignmentEligibilityService::canViewTaskType($user, $task->task_type)) {
+            return false;
+        }
+
+        if ($user->isSystemAdministrator() || in_array($user->scopeLevel(), ['division', 'system'], true)) {
+            return true;
+        }
+
+        if (in_array($task->task_type, [
+            Task::TYPE_BILL_DELIVERY,
+            Task::TYPE_PAYMENT_FOLLOWUP,
+            Task::TYPE_ENFORCEMENT_VISIT,
+        ], true)) {
+            return app(EnforcementTaskScopeService::class)->canViewTask($task, $user);
+        }
+
+        if ($user->scopeLevel() === 'section') {
+            return $task->assigned_to
+                && User::where('id', $task->assigned_to)->where('section_id', $user->section_id)->where('is_active', true)->exists();
+        }
+
+        if ($user->scopeLevel() === 'team') {
+            return $task->assigned_to === $user->id
+                || ($task->assigned_to && User::where('id', $task->assigned_to)
+                    ->where('supervisor_id', $user->id)->where('is_active', true)->exists());
+        }
+
+        return $task->assigned_to == $user->id || $task->assigned_by == $user->id;
+    }
+
+    /**
+     * Every reference supplied with an upload must independently be visible to
+     * the caller; an authorized task must not be used to attach a photo to an
+     * unrelated restricted bill, visit, valuation, or discovery.
+     */
+    private function assertEvidenceReferencesInScope(array $data, User $user): void
+    {
+        if (isset($data['bill_id'])) {
+            $visibleBills = $this->visibleBillIds($user);
+            abort_unless(
+                $visibleBills === null || in_array((int) $data['bill_id'], array_map('intval', $visibleBills), true),
+                403,
+                'Bill is outside your data scope.',
+            );
+        }
+
+        if (isset($data['task_id'])) {
+            $task = Task::findOrFail($data['task_id']);
+            abort_unless($this->canViewTask($task, $user), 403, 'Task is outside your data scope.');
+        }
+
+        if (isset($data['visit_id'])) {
+            $visit = EnforcementVisit::findOrFail($data['visit_id']);
+            abort_unless(
+                $visit->officer_id === $user->id || $this->isEvidenceManager($user),
+                403,
+                'Visit is outside your data scope.',
+            );
+        }
+
+        if (isset($data['valuation_id'])) {
+            $valuation = Valuation::findOrFail($data['valuation_id']);
+            abort_unless(
+                app(PropertyRecordAccess::class)->canViewValuation($valuation, $user),
+                403,
+                'Valuation is outside your data scope.',
+            );
+        }
+
+        if (isset($data['discovery_id'])) {
+            $discovery = PropertyDiscovery::findOrFail($data['discovery_id']);
+            abort_unless(
+                app(PropertyRecordAccess::class)->canViewDiscovery($discovery, $user),
+                403,
+                'Discovery is outside your data scope.',
+            );
+        }
+
+        if (isset($data['task_id'], $data['bill_id'])) {
+            $task = Task::findOrFail($data['task_id']);
+            abort_unless(
+                $task->reference_type === 'property_bill'
+                && (int) $task->reference_id === (int) $data['bill_id'],
+                422,
+                'Bill reference does not match the selected task.',
+            );
+        }
+
+        if (isset($data['visit_id'], $data['task_id'])) {
+            $visit = EnforcementVisit::findOrFail($data['visit_id']);
+            abort_unless((int) $visit->task_id === (int) $data['task_id'], 422, 'Visit reference does not match the selected task.');
+        }
+
+        if (isset($data['visit_id'], $data['bill_id'])) {
+            $visit = EnforcementVisit::findOrFail($data['visit_id']);
+            abort_unless((int) $visit->bill_id === (int) $data['bill_id'], 422, 'Visit reference does not match the selected bill.');
+        }
+
+        foreach ([
+            'valuation_id' => 'valuation',
+            'discovery_id' => 'property_discovery',
+        ] as $field => $referenceType) {
+            if (isset($data[$field], $data['task_id'])) {
+                $task = Task::findOrFail($data['task_id']);
+                abort_unless(
+                    $task->reference_type === $referenceType
+                    && (int) $task->reference_id === (int) $data[$field],
+                    422,
+                    'Task reference does not match the selected record.',
+                );
+            }
+        }
     }
 
     /** Evidence managers (division/system scope) cross-check any record. */

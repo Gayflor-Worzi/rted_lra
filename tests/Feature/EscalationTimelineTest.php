@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Models\EnforcementEscalationRequest;
+use App\Models\EnforcementLegalReferral;
 use App\Models\Payment;
 use App\Models\PaymentVerification;
 use App\Models\PropertyBill;
@@ -10,6 +12,7 @@ use App\Models\User;
 use App\Services\EscalationService;
 use Carbon\CarbonImmutable;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Feature\Concerns\LocalDemoUsers;
 use Tests\TestCase;
 
 /**
@@ -19,14 +22,15 @@ use Tests\TestCase;
  *
  *   30-Day Reminder  — 30 elapsed days since delivery
  *   72-Hour Demand   — 30 days after the 30-day notice
- *   Final Enforcement — 3 days after the 72-hour demand
- *   Closure          — 21 days of escalation
+ *   Referral to Legal - after 72-hour warning expires (3 days after final notice)
+ *   Referral to Legal - after 72-hour warning expires (3 days after final notice)
  *
  * Payment/verification state always holds the ladder. Verified with simulated
  * dates against the real service (Beta readiness review §16).
  */
 class EscalationTimelineTest extends TestCase
 {
+    use LocalDemoUsers;
     use RefreshDatabase;
 
     private int $billCounter = 0;
@@ -51,6 +55,29 @@ class EscalationTimelineTest extends TestCase
     private function enforcementOfficer(): User
     {
         return User::where('email', 'enf.officer@test.lra')->firstOrFail();
+    }
+
+    private function approvedRequest(Task $task, string $action, string $targetStatus): EnforcementEscalationRequest
+    {
+        $supervisor = $this->localEnforcementSupervisor();
+        $manager = $this->localRoleUser('enf.manager@test.lra', 'Enforcement Manager', 'ENF');
+
+        $request = EnforcementEscalationRequest::query()->create([
+            'task_id' => $task->id,
+            'requested_by' => $supervisor->id,
+            'status' => EnforcementEscalationRequest::STATUS_APPROVED,
+            'requested_action' => $action,
+            'target_status' => $targetStatus,
+            'reason' => 'Approved test escalation request.',
+        ]);
+
+        $request->forceFill([
+            'decided_by' => $manager->id,
+            'decided_at' => now(),
+            'execution_authorized_at' => now(),
+        ])->save();
+
+        return $request;
     }
 
     private function makeBill(array $extra = []): PropertyBill
@@ -133,7 +160,9 @@ class EscalationTimelineTest extends TestCase
         $this->assertSame('30-Day Warning', $result['stage']);
         $this->assertSame('issue_thirty_day', $result['eligible_action']);
 
-        $this->assertSame('30-Day Warning', $service->autoAdvance($bill, $this->enforcementOfficer()));
+        $approval = $this->approvedRequest($task, 'issue_thirty_day', '30-Day Warning');
+        $manager = $this->localRoleUser('enf.manager@test.lra', 'Enforcement Manager', 'ENF');
+        $this->assertSame('30-Day Warning', $service->autoAdvance($bill, $manager, $approval));
 
         $bill->refresh();
         $task->refresh();
@@ -177,7 +206,9 @@ class EscalationTimelineTest extends TestCase
         $this->assertSame('72-Hour Warning', $result['stage']);
         $this->assertSame('issue_seventy_two_hour', $result['eligible_action']);
 
-        $this->assertSame('72-Hour Warning', $service->autoAdvance($bill, $this->enforcementOfficer()));
+        $approval = $this->approvedRequest($task, 'issue_seventy_two_hour', '72-Hour Warning');
+        $manager = $this->localRoleUser('enf.manager@test.lra', 'Enforcement Manager', 'ENF');
+        $this->assertSame('72-Hour Warning', $service->autoAdvance($bill, $manager, $approval));
 
         $bill->refresh();
         $task->refresh();
@@ -187,7 +218,7 @@ class EscalationTimelineTest extends TestCase
     }
 
     /* ----------------------------------------------------------------
-     * Final Enforcement — 3 days after the demand; Closure — 21 days
+     * Final Enforcement - 3 days after the demand; Referral to Legal - after 72-hour warning expiry
      * ---------------------------------------------------------------- */
 
     public function test_final_enforcement_waiting_window_is_three_days(): void
@@ -202,7 +233,7 @@ class EscalationTimelineTest extends TestCase
 
         $this->freeze('2026-11-02 10:00:00');
         $bill = $this->makeBill($base);
-        $this->makeTask($bill, '72-Hour Warning');
+        $task = $this->makeTask($bill, '72-Hour Warning');
         $service = app(EscalationService::class);
 
         $this->assertNull($service->evaluate($bill)['eligible_action']);
@@ -213,7 +244,9 @@ class EscalationTimelineTest extends TestCase
         $task = $bill->tasks()->orderByDesc('id')->first();
         $this->assertSame('Escalated', $service->evaluate($bill)['stage']);
         $this->assertSame('final_enforcement', $service->evaluate($bill)['eligible_action']);
-        $this->assertSame('Escalated', $service->autoAdvance($bill, $this->enforcementOfficer()));
+        $approval = $this->approvedRequest($task, 'final_enforcement', 'Escalated');
+        $manager = $this->localRoleUser('enf.manager@test.lra', 'Enforcement Manager', 'ENF');
+        $this->assertSame('Escalated', $service->autoAdvance($bill, $manager, $approval));
 
         $bill->refresh();
         $task->refresh();
@@ -221,7 +254,7 @@ class EscalationTimelineTest extends TestCase
         $this->assertSame('Escalated', $task->status);
     }
 
-    public function test_closure_only_after_21_days_of_escalation(): void
+    public function test_legal_referral_after_72_hour_warning_expiry_when_unresolved_and_not_closure(): void
     {
         $base = [
             'delivery_date' => '2026-09-01',
@@ -231,25 +264,89 @@ class EscalationTimelineTest extends TestCase
             'escalation_stage' => 'Escalated',
         ];
 
-        $this->freeze('2026-11-20 10:00:00');
+        // 72-hour warning has not yet expired (2 days after issue).
+        $this->freeze('2026-11-02 10:00:00');
         $bill = $this->makeBill($base);
-        $this->makeTask($bill, 'Escalated');
+        $task = $this->makeTask($bill, 'Escalated');
         $service = app(EscalationService::class);
 
         $this->assertNull($service->evaluate($bill)['eligible_action']);
         $this->assertNull($service->autoAdvance($bill));
         $this->assertSame('Escalated', $bill->fresh()->escalation_stage);
 
-        $this->freeze('2026-11-22 10:00:00');
+        // 72-hour warning period expired (3 days) and debt remains unresolved.
+        $this->freeze('2026-11-03 10:00:00');
         $task = $bill->tasks()->orderByDesc('id')->first();
-        $this->assertSame('closure', $service->evaluate($bill)['eligible_action']);
-        $this->assertSame('Closure', $service->autoAdvance($bill, $this->enforcementOfficer()));
+        $evaluation = $service->evaluate($bill);
+        $this->assertSame('closure', $evaluation['eligible_action']);
+        $this->assertSame('Referred to Legal', $evaluation['stage']);
+        $approval = $this->approvedRequest($task, 'closure', 'Referred to Legal');
+        $manager = $this->localRoleUser('enf.manager@test.lra', 'Enforcement Manager', 'ENF');
+        $this->assertSame('Referred to Legal', $service->autoAdvance($bill, $manager, $approval));
 
         $bill->refresh();
         $task->refresh();
-        $this->assertSame('Closure', $bill->escalation_stage);
-        $this->assertSame('Closed', $task->status);
-        $this->assertNotNull($task->completed_at);
+        $this->assertSame('Referred to Legal', $bill->escalation_stage);
+        $this->assertSame('Referred to Legal', $task->status);
+        $this->assertNull($task->completed_at);
+        $this->assertNotSame('Closed', $task->status);
+
+        $referral = EnforcementLegalReferral::where('escalation_request_id', $approval->id)->first();
+        $this->assertNotNull($referral);
+        $this->assertSame($bill->id, $referral->bill_id);
+        $this->assertSame($task->id, $referral->task_id);
+        $this->assertSame($manager->id, $referral->referred_by);
+        $this->assertSame('Legal Department', $referral->destination);
+        $this->assertSame($bill->document_number, $referral->case_reference);
+        $this->assertSame('2026-11-03', $referral->referral_date?->toDateString());
+        // RETD handover record (not Legal case management): referral recorded;
+        // actual evidence handover/acknowledgement is not assumed by execution.
+        $this->assertNull($referral->handover_status);
+        $this->assertNull($referral->handover_date);
+        $this->assertSame('Legal Department', $referral->recipient_department);
+        $this->assertNull($referral->acknowledged_at);
+        $this->assertNull($referral->outcome_status);
+    }
+
+    public function test_legal_referral_unavailable_when_debt_settled_even_after_warning_expiry(): void
+    {
+        $this->freeze('2026-11-03 10:00:00');
+        $bill = $this->makeBill([
+            'delivery_date' => '2026-09-01',
+            'thirty_day_notice_date' => '2026-10-01',
+            'final_notice_date' => '2026-10-31',
+            'case_status' => 'Escalated',
+            'escalation_stage' => 'Escalated',
+            'outstanding_balance' => 0,
+            'payment_status' => 'Paid',
+        ]);
+        $task = $this->makeTask($bill, 'Escalated');
+        $service = app(EscalationService::class);
+
+        $this->assertNull($service->evaluate($bill)['eligible_action']);
+        $this->assertNull($service->autoAdvance($bill, $this->localRoleUser('enf.manager@test.lra', 'Enforcement Manager', 'ENF'), $this->approvedRequest($task, 'closure', 'Referred to Legal')));
+        $this->assertSame('Escalated', $task->fresh()->status);
+        $this->assertDatabaseCount('enforcement_legal_referrals', 0);
+    }
+
+    public function test_legal_referral_unavailable_without_approved_executed_formal_action(): void
+    {
+        $this->freeze('2026-11-03 10:00:00');
+        $bill = $this->makeBill([
+            'delivery_date' => '2026-09-01',
+            'thirty_day_notice_date' => '2026-10-01',
+            'final_notice_date' => '2026-10-31',
+            'case_status' => 'Escalated',
+            'escalation_stage' => 'Escalated',
+        ]);
+        $task = $this->makeTask($bill, 'Escalated');
+        $service = app(EscalationService::class);
+
+        $this->assertSame('closure', $service->evaluate($bill)['eligible_action']);
+        // No approval passed -> must not execute.
+        $this->assertNull($service->autoAdvance($bill, $this->localRoleUser('enf.manager@test.lra', 'Enforcement Manager', 'ENF'), null));
+        $this->assertSame('Escalated', $task->fresh()->status);
+        $this->assertDatabaseCount('enforcement_legal_referrals', 0);
     }
 
     /* ----------------------------------------------------------------

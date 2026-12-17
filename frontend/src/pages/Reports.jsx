@@ -3,15 +3,16 @@ import api, { unwrap, errMsg } from '../api'
 import { Card, Stat, Badge, Spinner, ErrorBox, Btn, Input, PageTitle, fmtDate, fmtMoney, fmtTime } from '../ui'
 import { useAuth } from '../auth'
 import Analytics from '../components/Analytics'
+import SavedReportControls from '../components/SavedReportControls'
 import { CASE_STATUSES, PAYMENT_STATUSES, TASK_STATUSES, targetMetricLabel } from '../lib/constants'
 
 const KINDS = [
-  { id: 'bills', label: 'Property Bills', icon: '🧾', viewPermissions: ['reports.view'], exportPermissions: ['reports.view', 'reports.export'] },
-  { id: 'collections', label: 'Collections', icon: '💰', viewPermissions: ['reports.view'], exportPermissions: ['reports.view', 'reports.export'] },
-  { id: 'enforcement', label: 'Enforcement', icon: '👮', viewPermissions: ['reports.view', 'enforcement.view_assignments'], exportPermissions: ['reports.view', 'reports.export', 'enforcement.view_assignments'] },
-  { id: 'valuations', label: 'Valuations', icon: '🏢', viewPermissions: ['reports.view', 'valuation.view_history'], exportPermissions: ['reports.view', 'reports.export', 'valuation.view_history'] },
-  { id: 'discoveries', label: 'Discoveries', icon: '📡', viewPermissions: ['reports.view', 'discovery.view', 'discovery.create'], exportPermissions: ['reports.view', 'reports.export', 'discovery.view', 'discovery.create'] },
-  { id: 'payment-queue', label: 'Payment Queue', icon: '🔁', viewPermissions: ['reports.view', 'payments.view_queue', 'payments.view_history'], exportPermissions: ['reports.view', 'reports.export', 'payments.view_queue', 'payments.view_history'] },
+  { id: 'bills', label: 'Property Bills', icon: '🧾', viewPermissions: ['reports.view'] },
+  { id: 'collections', label: 'Collections', icon: '💰', viewPermissions: ['reports.view'] },
+  { id: 'enforcement', label: 'Enforcement', icon: '👮', viewPermissions: ['reports.view', 'enforcement.view_assignments'] },
+  { id: 'valuations', label: 'Valuations', icon: '🏢', viewPermissions: ['reports.view', 'valuation.view_history'] },
+  { id: 'discoveries', label: 'Discoveries', icon: '📡', viewPermissions: ['reports.view', 'discovery.view', 'discovery.create'] },
+  { id: 'payment-queue', label: 'Payment Queue', icon: '🔁', viewPermissions: ['reports.view', 'payments.view_queue', 'payments.view_history'] },
 ]
 
 // Extra filters beyond the date range — applied to the on-screen list AND to
@@ -52,10 +53,14 @@ const EXTRA = {
 const QUICK = [
   { id: '', label: 'All time' },
   { id: 'today', label: 'Today' },
+  { id: 'last_7_days', label: 'Last 7 days' },
+  { id: 'last_30_days', label: 'Last 30 days' },
   { id: 'this_week', label: 'This week' },
   { id: 'this_month', label: 'This month' },
-  { id: 'quarter', label: 'Quarter' },
-  { id: 'yearly', label: 'Year' },
+  { id: 'quarter', label: 'Current quarter' },
+  { id: 'previous_quarter', label: 'Previous quarter' },
+  { id: 'yearly', label: 'Current year' },
+  { id: 'previous_year', label: 'Previous year' },
 ]
 
 const TONE = { Approved: 'green', Successful: 'green', Paid: 'green', Closed: 'green', 'Fully Verified': 'green', 'Match Found': 'green' }
@@ -63,8 +68,7 @@ const TONE = { Approved: 'green', Successful: 'green', Paid: 'green', Closed: 'g
 export default function Reports() {
   const { can, user } = useAuth()
   const availableKinds = KINDS.filter((item) =>
-    item.viewPermissions.some((permission) => can(permission)) ||
-    item.exportPermissions.some((permission) => can(permission)))
+    item.viewPermissions.some((permission) => can(permission)))
   const canViewTasks = can('tasks.view_own')
   const canViewAnalytics = can('dashboard.view_own', 'dashboard.view_section', 'dashboard.view_division')
   const isManagementPerformance = [
@@ -72,7 +76,13 @@ export default function Reports() {
     'Account Supervisor', 'Valuation Supervisor', 'Enforcement Supervisor',
     'Assistant Commissioner',
   ].includes(user?.role)
-  const [view, setView] = useState(() => canViewTasks ? 'my-tasks' : 'my-performance')
+  const [view, setView] = useState(() => (
+    isManagementPerformance && canViewAnalytics
+      ? 'analytics'
+      : canViewTasks
+        ? 'my-tasks'
+        : 'my-performance'
+  ))
   const [kind, setKind] = useState('bills')
   const [res, setRes] = useState(null)
   const [err, setErr] = useState('')
@@ -86,9 +96,22 @@ export default function Reports() {
   const [performance, setPerformance] = useState(null)
   const [personalLoading, setPersonalLoading] = useState(false)
   const [taskStatus, setTaskStatus] = useState('')
+  const [page, setPage] = useState(1)
+  const [sort, setSort] = useState({ key: '', direction: 'asc' })
+  const [columnVisibility, setColumnVisibility] = useState({})
 
-  const setFilter = (key, value) => setF((f) => ({ ...f, [key]: value }))
-  const resetAll = () => { setQuick(''); setStartDate(''); setEndDate(''); setF({}) }
+  const setFilter = (key, value) => {
+    setPage(1)
+    setF((f) => ({ ...f, [key]: value }))
+  }
+  const toggleSort = (key) => {
+    setPage(1)
+    setSort((current) => ({
+      key,
+      direction: current.key === key && current.direction === 'asc' ? 'desc' : 'asc',
+    }))
+  }
+  const resetAll = () => { setQuick(''); setStartDate(''); setEndDate(''); setF({}); setPage(1) }
 
   useEffect(() => {
     if (!can('staff.view')) return
@@ -105,6 +128,12 @@ export default function Reports() {
       if (endDate) p.end_date = endDate
     }
     Object.entries(filters).forEach(([k, v]) => { if (v !== '' && v != null) p[k] = v })
+    if (sort.key) {
+      p.sort_by = sort.key
+      p.sort_direction = sort.direction
+    }
+    p.page = page
+    p.per_page = 20
     return p
   }
 
@@ -119,7 +148,7 @@ export default function Reports() {
     if (view !== 'registers' || !report || !report.viewPermissions.some((permission) => can(permission))) return
     setRes(null)
     load()
-  }, [view, kind, quick, startDate, endDate, filters]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [view, kind, quick, startDate, endDate, filters, page, sort]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const taskParams = () => {
     const p = {}
@@ -129,6 +158,8 @@ export default function Reports() {
       if (endDate) p.end_date = endDate
     }
     if (taskStatus) p.status = taskStatus
+    p.page = page
+    p.per_page = 50
     return p
   }
 
@@ -147,7 +178,7 @@ export default function Reports() {
       })
       .catch((ex) => setErr(errMsg(ex, 'Unable to load this report.')))
       .finally(() => setPersonalLoading(false))
-  }, [view, quick, startDate, endDate, taskStatus, isManagementPerformance]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [view, quick, startDate, endDate, taskStatus, isManagementPerformance, page]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const download = async (format) => {
     setErr(''); setDl(format)
@@ -156,7 +187,7 @@ export default function Reports() {
         ? '/reports/my/tasks/export'
         : isManagementPerformance ? '/reports/management/performance/export' : '/reports/my/performance/export'
       const reportParams = view === 'registers'
-        ? { ...params(), format }
+        ? { ...params(), format, columns: visibleColumnKeys }
         : view === 'my-tasks'
           ? { ...taskParams(), format }
           : { format }
@@ -179,6 +210,30 @@ export default function Reports() {
   const rows = res?.rows?.data || []
   const canPreviewKind = KINDS.find((item) => item.id === kind)?.viewPermissions.some((permission) => can(permission))
   const meta = { cols: COLS[kind] || [] }
+  const sortableColumns = new Set(SORTABLE_COLUMNS[kind] || [])
+  const visibleColumnKeys = columnVisibility[kind] || meta.cols.map((column) => column.key)
+  const visibleColumns = meta.cols.filter((column) => visibleColumnKeys.includes(column.key))
+  const selectedPeriod = quick
+    ? QUICK.find((item) => item.id === quick)?.label || quick
+    : startDate || endDate
+      ? `${startDate || 'Beginning'} to ${endDate || 'Present'}`
+      : 'All time'
+  const toggleColumn = (key) => {
+    setColumnVisibility((current) => {
+      const currentKeys = current[kind] || meta.cols.map((column) => column.key)
+      if (currentKeys.includes(key)) {
+        if (currentKeys.length === 1) return current
+        return { ...current, [kind]: currentKeys.filter((item) => item !== key) }
+      }
+
+      return {
+        ...current,
+        [kind]: meta.cols
+          .filter((column) => currentKeys.includes(column.key) || column.key === key)
+          .map((column) => column.key),
+      }
+    })
+  }
 
   return (
     <div className="space-y-4">
@@ -186,12 +241,12 @@ export default function Reports() {
       <ErrorBox error={err} />
 
       <div className="flex flex-wrap gap-2">
-        {canViewTasks && <ReportTab active={view === 'my-tasks'} onClick={() => setView('my-tasks')}>My Tasks</ReportTab>}
-        <ReportTab active={view === 'my-performance'} onClick={() => setView('my-performance')}>
+        {canViewTasks && <ReportTab active={view === 'my-tasks'} onClick={() => { setPage(1); setView('my-tasks') }}>My Tasks</ReportTab>}
+        <ReportTab active={view === 'my-performance'} onClick={() => { setPage(1); setView('my-performance') }}>
           {isManagementPerformance ? 'Management Performance' : 'My Performance'}
         </ReportTab>
-        {availableKinds.length > 0 && <ReportTab active={view === 'registers'} onClick={() => { setView('registers'); setKind(availableKinds[0].id) }}>Registers</ReportTab>}
-        {canViewAnalytics && <ReportTab active={view === 'analytics'} onClick={() => setView('analytics')}>Analytics Exports</ReportTab>}
+        {availableKinds.length > 0 && <ReportTab active={view === 'registers'} onClick={() => { setPage(1); setView('registers'); setKind(availableKinds[0].id) }}>Registers</ReportTab>}
+        {canViewAnalytics && <ReportTab active={view === 'analytics'} onClick={() => setView('analytics')}>Executive Overview & Analytics</ReportTab>}
       </div>
 
       {view === 'my-tasks' && canViewTasks && (
@@ -199,14 +254,17 @@ export default function Reports() {
           loading={personalLoading}
           rows={personalTasks?.data || []}
           total={personalTasks?.total || 0}
+          currentPage={personalTasks?.current_page || 1}
+          lastPage={personalTasks?.last_page || 1}
+          onPageChange={setPage}
           quick={quick}
-          setQuick={setQuick}
+          setQuick={(value) => { setQuick(value); setPage(1) }}
           startDate={startDate}
-          setStartDate={setStartDate}
+          setStartDate={(value) => { setStartDate(value); setPage(1) }}
           endDate={endDate}
-          setEndDate={setEndDate}
+          setEndDate={(value) => { setEndDate(value); setPage(1) }}
           taskStatus={taskStatus}
-          setTaskStatus={setTaskStatus}
+          setTaskStatus={(value) => { setTaskStatus(value); setPage(1) }}
           onReset={() => { resetAll(); setTaskStatus('') }}
           onDownload={download}
           downloading={dl}
@@ -224,14 +282,14 @@ export default function Reports() {
           />
         )
       )}
-      {view === 'analytics' && canViewAnalytics && <Analytics heading="Dashboard analytics report" />}
+      {view === 'analytics' && canViewAnalytics && <Analytics heading="Executive Overview & Analytics" showSavedViews />}
       {view === 'registers' && availableKinds.length === 0 && <Card>No operational registers are available for this account.</Card>}
       {view === 'registers' && availableKinds.length > 0 && (
         <>
       {/* Register tabs remain permission-filtered; each endpoint enforces the same permission server-side. */}
       <div className="flex flex-wrap gap-2">
         {availableKinds.map((k) => (
-          <button key={k.id} onClick={() => { setKind(k.id); setRes(null); setF({}) }} type="button"
+          <button key={k.id} onClick={() => { setKind(k.id); setRes(null); setF({}); setPage(1); setSort({ key: '', direction: 'asc' }) }} type="button"
             className={`px-4 py-2 rounded-xl text-sm font-semibold transition ${kind === k.id ? 'bg-navy-800 text-white shadow' : 'bg-white text-slate-600 border border-slate-200 hover:border-slate-300'}`}>
             {k.icon} {k.label}
           </button>
@@ -256,10 +314,34 @@ export default function Reports() {
 
       {/* Filters + export */}
       <Card title="Date filter & export">
+        <div className="mb-4">
+          <SavedReportControls
+            key={`register-${kind}`}
+            reportType="register"
+            reportKey={kind}
+            configuration={{
+              quick,
+              startDate,
+              endDate,
+              filters,
+              sort,
+              columns: visibleColumnKeys,
+            }}
+            onApply={(config) => {
+              setQuick(config.quick || '')
+              setStartDate(config.startDate || '')
+              setEndDate(config.endDate || '')
+              setF(config.filters || {})
+              setSort(config.sort || { key: '', direction: 'asc' })
+              setColumnVisibility((current) => ({ ...current, [kind]: config.columns || meta.cols.map((column) => column.key) }))
+              setPage(1)
+            }}
+          />
+        </div>
         <div className="flex flex-wrap items-end gap-3">
           <div className="flex flex-wrap gap-1.5">
             {QUICK.map((q) => (
-              <button key={q.id} onClick={() => { setQuick(q.id); setStartDate(''); setEndDate('') }}
+              <button key={q.id} onClick={() => { setQuick(q.id); setStartDate(''); setEndDate(''); setPage(1) }}
                 className={`px-3 py-1.5 rounded-full text-xs font-semibold transition ${quick === q.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
                 {q.label}
               </button>
@@ -267,8 +349,8 @@ export default function Reports() {
           </div>
           <div className="flex items-center gap-2 ml-auto">
             <div className="flex items-center gap-1.5 text-xs text-slate-500 font-semibold">
-              From <Input type="date" className="w-auto" value={startDate} onChange={(e) => { setStartDate(e.target.value); setQuick('') }} />
-              To <Input type="date" className="w-auto" value={endDate} onChange={(e) => { setEndDate(e.target.value); setQuick('') }} />
+              From <Input type="date" className="w-auto" value={startDate} onChange={(e) => { setStartDate(e.target.value); setQuick(''); setPage(1) }} />
+              To <Input type="date" className="w-auto" value={endDate} onChange={(e) => { setEndDate(e.target.value); setQuick(''); setPage(1) }} />
             </div>
           </div>
         </div>
@@ -300,15 +382,47 @@ export default function Reports() {
           </button>
         </div>
         <div className="flex items-center gap-2 mt-3 pt-3 border-t border-slate-100">
-          <span className="text-sm font-semibold text-navy-800">{rows.length} record(s)</span>
+          <span className="text-sm font-semibold text-navy-800">
+            Showing {rows.length} of {res?.rows?.total ?? 0} matching record(s)
+          </span>
           <div className="flex-1" />
-          {KINDS.find((item) => item.id === kind)?.exportPermissions.some((permission) => can(permission)) && (
+          {can('reports.export') && (
+            <span className="text-xs text-slate-500">
+              {KINDS.find((item) => item.id === kind)?.label} · {selectedPeriod}
+            </span>
+          )}
+          <details className="relative">
+            <summary className="cursor-pointer list-none px-3 py-2 rounded-xl text-sm font-semibold text-slate-600 border border-slate-200 hover:bg-slate-50">
+              Columns ({visibleColumns.length}/{meta.cols.length})
+            </summary>
+            <div className="absolute right-0 z-10 mt-2 min-w-48 rounded-xl border border-slate-200 bg-white p-3 shadow-lg">
+              {meta.cols.map((column) => (
+                <label key={column.key} className="flex items-center gap-2 py-1 text-sm text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={visibleColumnKeys.includes(column.key)}
+                    disabled={visibleColumnKeys.length === 1 && visibleColumnKeys.includes(column.key)}
+                    onChange={() => toggleColumn(column.key)}
+                  />
+                  {column.label}
+                </label>
+              ))}
+              <button type="button" className="mt-2 text-xs font-semibold text-brand-700 hover:underline"
+                onClick={() => setColumnVisibility((current) => ({ ...current, [kind]: meta.cols.map((column) => column.key) }))}>
+                Show all columns
+              </button>
+            </div>
+          </details>
+          {can('reports.export') && KINDS.find((item) => item.id === kind)?.viewPermissions.some((permission) => can(permission)) && (
             <>
               <Btn tone="navy" onClick={() => download('csv')} disabled={dl === 'csv'}>
                 {dl === 'csv' ? 'Downloading…' : '⬇ CSV'}
               </Btn>
               <Btn onClick={() => download('pdf')} disabled={dl === 'pdf'}>
                 {dl === 'pdf' ? 'Downloading…' : '⬇ A4 PDF'}
+              </Btn>
+              <Btn onClick={() => download('xlsx')} disabled={dl === 'xlsx'}>
+                {dl === 'xlsx' ? 'Downloading…' : '⬇ Excel'}
               </Btn>
             </>
           )}
@@ -322,15 +436,30 @@ export default function Reports() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-left text-[11px] uppercase tracking-wide text-slate-400 border-b border-slate-100">
-                  {meta.cols.map((c) => <th key={c.key} className={c.align === 'r' ? 'px-2 py-2 text-right' : 'px-2 py-2'}>{c.label}</th>)}
+                  {visibleColumns.map((column) => {
+                    const sortable = sortableColumns.has(column.key)
+                    const active = sort.key === column.key
+                    const ariaSort = active ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'
+
+                    return (
+                      <th key={column.key} aria-sort={ariaSort}
+                        className={column.align === 'r' ? 'px-2 py-2 text-right' : 'px-2 py-2'}>
+                        {sortable ? (
+                          <button type="button" onClick={() => toggleSort(column.key)} className="hover:text-navy-800">
+                            {column.label}{active ? (sort.direction === 'asc' ? ' ↑' : ' ↓') : ''}
+                          </button>
+                        ) : column.label}
+                      </th>
+                    )
+                  })}
                 </tr>
               </thead>
               <tbody>
                 {rows.length === 0 ? (
-                  <tr><td colSpan={meta.cols.length} className="px-5 py-8 text-center text-sm text-slate-400">No records for this filter.</td></tr>
+                  <tr><td colSpan={visibleColumns.length} className="px-5 py-8 text-center text-sm text-slate-400">No records for this filter.</td></tr>
                 ) : rows.map((row, i) => (
                   <tr key={row.id ?? i} className="border-b border-slate-50 hover:bg-slate-50/60">
-                    {meta.cols.map((c) => {
+                    {visibleColumns.map((c) => {
                       const v = c.render ? c.render(row) : row[c.key]
                       const badged = c.badge && v
                       const val = c.money ? fmtMoney(v) : c.date ? fmtDate(v) : c.time ? fmtTime(v) : v
@@ -345,6 +474,17 @@ export default function Reports() {
               </tbody>
             </table>
           </div>
+          {res.rows?.total > 0 && (
+            <div className="flex items-center justify-between mt-4 text-sm">
+              <span className="text-slate-500">
+                Page {res.rows.current_page} of {res.rows.last_page}
+              </span>
+              <div className="flex gap-2">
+                <Btn tone="white" disabled={res.rows.current_page <= 1} onClick={() => setPage((current) => current - 1)}>Previous</Btn>
+                <Btn tone="white" disabled={res.rows.current_page >= res.rows.last_page} onClick={() => setPage((current) => current + 1)}>Next</Btn>
+              </div>
+            </div>
+          )}
         </Card>
       )}
         </>
@@ -362,7 +502,7 @@ function ReportTab({ active, onClick, children }) {
   )
 }
 
-function PersonalTaskReport({ loading, rows, total, quick, setQuick, startDate, setStartDate, endDate, setEndDate, taskStatus, setTaskStatus, onReset, onDownload, downloading }) {
+function PersonalTaskReport({ loading, rows, total, currentPage, lastPage, onPageChange, quick, setQuick, startDate, setStartDate, endDate, setEndDate, taskStatus, setTaskStatus, onReset, onDownload, downloading }) {
   return (
     <Card title="My authorized tasks" right={<span className="text-sm text-slate-500">{total} record(s)</span>}>
       <div className="flex flex-wrap items-end gap-3 mb-4">
@@ -386,8 +526,10 @@ function PersonalTaskReport({ loading, rows, total, quick, setQuick, startDate, 
         <div className="flex-1" />
         <Btn tone="navy" onClick={() => onDownload('csv')} disabled={downloading === 'csv'}>{downloading === 'csv' ? 'Preparing…' : 'CSV'}</Btn>
         <Btn onClick={() => onDownload('pdf')} disabled={downloading === 'pdf'}>{downloading === 'pdf' ? 'Preparing…' : 'A4 PDF'}</Btn>
+        <Btn onClick={() => onDownload('xlsx')} disabled={downloading === 'xlsx'}>{downloading === 'xlsx' ? 'Preparing…' : 'Excel'}</Btn>
       </div>
       {loading ? <Spinner label="Loading your tasks…" /> : (
+        <>
         <div className="-mx-5 overflow-x-auto">
           <table className="w-full text-sm">
             <thead><tr className="text-left text-[11px] uppercase tracking-wide text-slate-400 border-b border-slate-100">
@@ -407,6 +549,17 @@ function PersonalTaskReport({ loading, rows, total, quick, setQuick, startDate, 
             ))}</tbody>
           </table>
         </div>
+        {total > 0 && (
+          <div className="flex items-center justify-between mt-4 text-sm">
+            <span className="text-slate-500">Showing {rows.length} of {total} matching task(s)</span>
+            <div className="flex gap-2">
+              <Btn tone="white" disabled={currentPage <= 1} onClick={() => onPageChange((current) => current - 1)}>Previous</Btn>
+              <span className="self-center text-xs text-slate-400">Page {currentPage} / {lastPage}</span>
+              <Btn tone="white" disabled={currentPage >= lastPage} onClick={() => onPageChange((current) => current + 1)}>Next</Btn>
+            </div>
+          </div>
+        )}
+        </>
       )}
       <p className="text-xs text-slate-400 mt-3">Task rows are restricted to tasks assigned to your account. PDF exports use A4 landscape pages.</p>
     </Card>
@@ -416,20 +569,45 @@ function PersonalTaskReport({ loading, rows, total, quick, setQuick, startDate, 
 function PersonalPerformanceReport({ data, loading, onDownload, downloading }) {
   const targets = data?.targets || []
   const overall = data?.overall
+  const metricGroups = Array.isArray(overall?.metric_groups) ? overall.metric_groups : []
   return (
     <Card title="My live performance targets" right={
       <div className="flex gap-2">
         <Btn tone="navy" onClick={() => onDownload('csv')} disabled={downloading === 'csv'}>{downloading === 'csv' ? 'Preparing…' : 'CSV'}</Btn>
         <Btn onClick={() => onDownload('pdf')} disabled={downloading === 'pdf'}>{downloading === 'pdf' ? 'Preparing…' : 'A4 PDF'}</Btn>
+        <Btn onClick={() => onDownload('xlsx')} disabled={downloading === 'xlsx'}>{downloading === 'xlsx' ? 'Preparing…' : 'Excel'}</Btn>
       </div>
     }>
       {loading ? <Spinner label="Loading your performance…" /> : (
         <>
-          {overall && (
-            <div className="grid sm:grid-cols-3 gap-3 mb-4">
-              <Stat label="Achieved" value={Number(overall.achieved_value).toLocaleString('en-US', { maximumFractionDigits: 2 })} />
-              <Stat label="Approved target" value={Number(overall.target_value).toLocaleString('en-US', { maximumFractionDigits: 2 })} />
-              <Stat label="Overall progress" value={overall.completion_rate == null ? 'N/A' : `${overall.completion_rate}%`} />
+          {metricGroups.length > 0 && (
+            <div className="grid gap-3 mb-4 sm:grid-cols-2 xl:grid-cols-3">
+              {metricGroups.map((group) => (
+                <div key={`${group.metric}|${group.measurement_unit || ''}`} className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="font-bold text-slate-800">
+                    {targetMetricLabel(group.metric)}
+                    {group.measurement_unit ? ` (${group.measurement_unit})` : ''}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">{group.targets_count} approved target(s)</div>
+                  <div className="mt-3 grid grid-cols-2 gap-3 text-sm">
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase text-slate-400">Target</div>
+                      <div>{Number(group.target_value).toLocaleString('en-US', { maximumFractionDigits: 2 })}</div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase text-slate-400">Verified achievement</div>
+                      <div>{group.achieved_value == null
+                        ? 'Unavailable'
+                        : Number(group.achieved_value).toLocaleString('en-US', { maximumFractionDigits: 2 })}</div>
+                    </div>
+                  </div>
+                  <div className="mt-2 text-xs text-slate-600">
+                    Progress: {group.completion_rate == null ? 'Unavailable' : `${group.completion_rate}%`}
+                    {' · '}
+                    {group.calculation_status === 'calculated' ? 'Calculated' : 'Calculation unavailable'}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
           {targets.length === 0 ? <p className="text-sm text-slate-400">No approved performance targets for your account.</p> : (
@@ -442,8 +620,8 @@ function PersonalPerformanceReport({ data, loading, onDownload, downloading }) {
                   <tr key={target.id} className="border-b border-slate-50">
                     <td className="px-2 py-2.5">{targetMetricLabel(target.metric)}{target.measurement_unit ? ` (${target.measurement_unit})` : ''}</td>
                     <td className="px-2 py-2.5">{target.target_value}</td>
-                    <td className="px-2 py-2.5">{target.achieved_value}</td>
-                    <td className="px-2 py-2.5">{target.completion_rate}%</td>
+                    <td className="px-2 py-2.5">{target.achieved_value == null ? 'Unavailable' : target.achieved_value}</td>
+                    <td className="px-2 py-2.5">{target.completion_rate == null ? 'Unavailable' : `${target.completion_rate}%`}</td>
                     <td className="px-2 py-2.5">{target.frequency}</td>
                     <td className="px-2 py-2.5">{target.start_date} – {target.end_date}</td>
                   </tr>
@@ -466,6 +644,7 @@ function ManagementPerformanceReport({ data, loading, onDownload, downloading })
       <div className="flex gap-2">
         <Btn tone="navy" onClick={() => onDownload('csv')} disabled={downloading === 'csv'}>{downloading === 'csv' ? 'Preparing…' : 'CSV'}</Btn>
         <Btn onClick={() => onDownload('pdf')} disabled={downloading === 'pdf'}>{downloading === 'pdf' ? 'Preparing…' : 'A4 PDF'}</Btn>
+        <Btn onClick={() => onDownload('xlsx')} disabled={downloading === 'xlsx'}>{downloading === 'xlsx' ? 'Preparing…' : 'Excel'}</Btn>
       </div>
     }>
       {loading ? <Spinner label="Loading management performance…" /> : (
@@ -506,6 +685,15 @@ function ManagementPerformanceReport({ data, loading, onDownload, downloading })
       )}
     </Card>
   )
+}
+
+const SORTABLE_COLUMNS = {
+  bills: ['property_id', 'tin', 'document_number', 'taxpayer_name', 'total_tax_due', 'payment_status', 'recipient_type', 'case_status', 'date_logged'],
+  collections: ['document_number', 'amount', 'payment_period', 'receipt_number', 'verified_at'],
+  enforcement: ['task_reference', 'task_type', 'status', 'due_date', 'created_at'],
+  valuations: ['valuation_reference', 'property_id', 'owner_name', 'status', 'assessed_value', 'annual_tax', 'created_at'],
+  discoveries: ['discovery_reference', 'property_id', 'tin', 'owner_name', 'property_classification', 'value_declaration_type', 'decision_path', 'status', 'discovery_date'],
+  'payment-queue': ['property_id', 'tin', 'document_number', 'receipt_number', 'amount_claimed', 'match_status', 'verification_status', 'created_at'],
 }
 
 const COLS = {

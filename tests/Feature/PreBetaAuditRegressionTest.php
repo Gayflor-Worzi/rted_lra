@@ -31,8 +31,8 @@ use Tests\TestCase;
  */
 class PreBetaAuditRegressionTest extends TestCase
 {
-    use LocalDemoUsers;
     use ApprovedEnforcementAssignments;
+    use LocalDemoUsers;
     use RefreshDatabase;
 
     protected function setUp(): void
@@ -313,8 +313,10 @@ class PreBetaAuditRegressionTest extends TestCase
             ->where('reference_id', $bill['id'])
             ->update(['status' => 'Closed']);
 
-        // Enforcement Supervisor (reports.view, team scope) must not see it.
-        Sanctum::actingAs($this->enforcementSupervisor());
+        // Give the supervisor export permission so this test isolates record scope.
+        $enforcementSupervisor = $this->enforcementSupervisor();
+        $enforcementSupervisor->role->grant('reports.export');
+        Sanctum::actingAs($enforcementSupervisor);
         $rows = $this->getJson('/api/v1/reports/bills?per_page=50')->assertOk()->json('data.rows.data');
         $this->assertNotContains($bill['id'], array_column($rows, 'id'));
         $csv = $this->get('/api/v1/reports/bills/export?format=csv')->assertOk()->getContent();

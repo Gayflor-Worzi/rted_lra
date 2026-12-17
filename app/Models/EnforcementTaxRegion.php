@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class EnforcementTaxRegion extends Model
@@ -33,6 +34,23 @@ class EnforcementTaxRegion extends Model
     public function districts(): HasMany
     {
         return $this->hasMany(EnforcementDistrict::class, 'region_id');
+    }
+
+    public function counties(): HasMany
+    {
+        return $this->hasMany(EnforcementCounty::class, 'region_id');
+    }
+
+    public function regionalSupervisors(): HasMany
+    {
+        return $this->hasMany(EnforcementRegionSupervisor::class, 'region_id');
+    }
+
+    public function assignedSupervisors(): BelongsToMany
+    {
+        return $this->belongsToMany(User::class, 'enforcement_region_supervisors', 'region_id', 'supervisor_id')
+            ->wherePivotNull('ended_at')
+            ->withPivot(['assigned_by', 'reason', 'started_at']);
     }
 
     public function supervisorHistory(): HasMany

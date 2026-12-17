@@ -60,6 +60,7 @@ class FileTraversalGuardTest extends TestCase
             'case_status' => PropertyBill::CASE_STATUSES[0],
             'date_logged' => now()->toDateString(),
             'assigned_enforcement_officer_id' => $officer->id,
+            'account_staff_id' => $this->manager()->id,
         ]);
     }
 

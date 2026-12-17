@@ -384,13 +384,16 @@ export default function ManagerDashboard() {
 
           {/* Financial summary (Account) */}
           {data.financial && (
-            <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
-              {data.financial.map((f, i) => (
-                <div key={i} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4">
-                  <div className="text-xs uppercase tracking-wider text-slate-400">{f.label}</div>
-                  <div className="text-xl font-bold mt-1 text-navy-800">{fmtMoney(f.value)}</div>
-                </div>
-              ))}
+            <div className="space-y-2">
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">Department-wide financial summary (all RETD bills)</p>
+              <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+                {data.financial.map((f, i) => (
+                  <div key={i} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4">
+                    <div className="text-xs uppercase tracking-wider text-slate-400">{f.label}</div>
+                    <div className="text-xl font-bold mt-1 text-navy-800">{fmtMoney(f.value)}</div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

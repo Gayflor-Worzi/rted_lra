@@ -29,6 +29,12 @@ vi.mock('./pages/enforcement/EnforcementHub', async () => {
     return <div data-testid="enforcement-tab">{params.get('tab')}</div>
   } }
 })
+vi.mock('./pages/AccountMyTasks', () => ({ default: () => <div data-testid="account-tasks-page" /> }))
+vi.mock('./pages/Discoveries', () => ({ default: () => <div data-testid="discoveries-page" /> }))
+vi.mock('./pages/StaffRoster', () => ({ default: () => <div data-testid="staff-roster-page" /> }))
+vi.mock('./pages/SectionWorkspaceTasks', () => ({
+  default: ({ workspace }) => <div data-testid="section-tasks-page">{workspace}</div>,
+}))
 
 let root
 let mount
@@ -119,18 +125,113 @@ describe('React Router application behavior', () => {
     expect(mount.querySelector('[data-testid="reports-page"]')).not.toBeNull()
   })
 
-  it.each([
-    ['/tasks', 'tasks'],
-    ['/discoveries', 'discoveries'],
-  ])('preserves the legacy redirect and search tab for %s', async (path, expectedTab) => {
+  it('sends an Enforcement Officer from /tasks to their own enforcement task list', async () => {
     mockUseAuth.mockReturnValue({
       user: { role: 'Enforcement Officer' },
       loading: false,
       can: (permission) => permission === 'tasks.view_own',
     })
 
-    await renderAt(path)
+    await renderAt('/tasks')
 
-    expect(mount.querySelector('[data-testid="enforcement-tab"]')?.textContent).toBe(expectedTab)
+    expect(mount.querySelector('[data-testid="enforcement-tab"]')?.textContent).toBe('tasks')
+  })
+
+  it('sends an Account Manager from /tasks into the Account workspace instead of Enforcement', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'Account Manager' },
+      loading: false,
+      can: (permission) => permission === 'tasks.view_own',
+    })
+
+    await renderAt('/tasks')
+
+    expect(mount.querySelector('[data-testid="account-tasks-page"]')).not.toBeNull()
+    expect(mount.querySelector('[data-testid="enforcement-tab"]')).toBeNull()
+  })
+
+  it('serves Property Discoveries on the neutral route without entering Enforcement', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'Account Manager' },
+      loading: false,
+      can: (permission) => permission === 'discovery.view',
+    })
+
+    await renderAt('/discoveries')
+
+    expect(mount.querySelector('[data-testid="discoveries-page"]')).not.toBeNull()
+    expect(mount.querySelector('[data-testid="enforcement-tab"]')).toBeNull()
+  })
+
+  it('denies Account & Records staff direct access to the Enforcement workspace', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'Account Manager' },
+      loading: false,
+      can: (permission) => ['enforcement.view_assignments', 'tasks.view_own'].includes(permission),
+    })
+
+    await renderAt('/enforcement')
+
+    expect(mount.textContent).toContain('Access Restricted')
+    expect(mount.querySelector('[data-testid="enforcement-tab"]')).toBeNull()
+  })
+
+  it('denies the M&E Officer direct access to the operational Enforcement workspace', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'M&E Officer' },
+      loading: false,
+      can: () => true,
+    })
+
+    await renderAt('/enforcement')
+
+    expect(mount.textContent).toContain('Access Restricted')
+    expect(mount.querySelector('[data-testid="enforcement-tab"]')).toBeNull()
+  })
+
+  it('sends the M&E Officer from /tasks to the dashboard, not Enforcement', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'M&E Officer' },
+      loading: false,
+      can: () => true,
+    })
+
+    await renderAt('/tasks')
+
+    expect(mount.querySelector('[data-testid="dashboard-page"]')?.textContent).toBe('/dashboard')
+    expect(mount.querySelector('[data-testid="enforcement-tab"]')).toBeNull()
+  })
+
+  it('keeps the Assistant Commissioner read-only oversight view of Enforcement', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'Assistant Commissioner' },
+      loading: false,
+      can: (permission) => permission === 'enforcement.view_assignments',
+    })
+
+    await renderAt('/enforcement')
+
+    expect(mount.querySelector('[data-testid="enforcement-tab"]')).not.toBeNull()
+  })
+
+  it('allows the Assistant Commissioner to open the read-only roster but denies an Account Officer', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { role: 'Assistant Commissioner' },
+      loading: false,
+      can: () => false,
+    })
+
+    await renderAt('/staff/roster')
+    expect(mount.querySelector('[data-testid="staff-roster-page"]')).not.toBeNull()
+
+    mockUseAuth.mockReturnValue({
+      user: { role: 'Account & Records Officer' },
+      loading: false,
+      can: () => true,
+    })
+
+    await renderAt('/staff/roster')
+    expect(mount.textContent).toContain('Access Restricted')
+    expect(mount.querySelector('[data-testid="staff-roster-page"]')).toBeNull()
   })
 })

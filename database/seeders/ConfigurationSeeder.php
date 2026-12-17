@@ -65,7 +65,7 @@ class ConfigurationSeeder extends Seeder
             'targets.approve',
             'me.assign_walkin', 'me.reassign', 'me.revise', 'me.flag_data_quality',
             'me.review', 'me.responsible',
-            'enforcement.escalation_override', 'notifications.broadcast',
+            'notifications.broadcast',
         ]);
         $grant('Account Manager', [
             ...$officialOutput,
@@ -194,7 +194,10 @@ class ConfigurationSeeder extends Seeder
 
             $role = Role::where('name', $roleName)->firstOrFail();
             $currentNames = $role->permissions()->pluck('permissions.name')->all();
-            $unexpected = array_values(array_diff($currentNames, $expectedNames));
+            $preservedLegacyGrants = $roleName === 'Account Manager'
+                ? array_values(array_intersect($currentNames, ['staff.force_password_reset']))
+                : [];
+            $unexpected = array_values(array_diff($currentNames, [...$expectedNames, ...$preservedLegacyGrants]));
             if ($unexpected !== []) {
                 throw new RuntimeException(
                     "Role permission configuration conflict for {$roleName}: "
@@ -214,7 +217,7 @@ class ConfigurationSeeder extends Seeder
             'dashboard.view_division', 'dashboard.view_section', 'dashboard.view_own',
             'bills.view', 'bills.history', 'bills.export',
             'tasks.view_division', 'tasks.view_section', 'tasks.view_own', 'tasks.view_history',
-            'enforcement.view_assignments', 'enforcement.escalate',
+            'enforcement.view_assignments',
             'enforcement.org.review',
             'payments.view_queue', 'payments.view_history',
             'valuation.approve', 'valuation.reject', 'valuation.view_history',
@@ -222,6 +225,7 @@ class ConfigurationSeeder extends Seeder
             'staff.view', 'staff.view_performance',
             'reports.view', 'reports.export', 'me.view', 'notifications.view', 'audit.view',
             'targets.view',
+            'performance.view', 'performance.revenue_target.approve', 'performance.export',
             'gps.view', 'gps.update',
         ]);
         $this->role('Account Manager', 'ACCT', 'section', [
@@ -238,6 +242,7 @@ class ConfigurationSeeder extends Seeder
             'staff.view', 'staff.create', 'staff.edit', 'staff.activate', 'staff.assign_role',
             'reports.view', 'reports.export', 'me.view', 'notifications.view',
             'targets.view', 'targets.create', 'targets.edit', 'targets.refresh',
+            'performance.view', 'performance.revenue_target.manage', 'performance.export',
             'audit.view',
         ]);
         $this->role('Account Supervisor', 'ACCT', 'team', [
@@ -247,6 +252,7 @@ class ConfigurationSeeder extends Seeder
             'payments.verify', 'payments.reject', 'payments.view_history',
             'tasks.view_section', 'tasks.view_own', 'tasks.view_history',
             'reports.view', 'notifications.view',
+            'performance.view',
         ]);
         $this->role('Account & Records Officer', 'ACCT', 'own', [
             'dashboard.view_own',
@@ -263,13 +269,15 @@ class ConfigurationSeeder extends Seeder
             'tasks.view_section', 'tasks.view_own',
             'tasks.priority', 'tasks.reopen', 'tasks.view_history',
             'enforcement.bill_delivery', 'enforcement.visit', 'enforcement.payment_followup',
-            'enforcement.view_assignments', 'enforcement.issue_warning', 'enforcement.escalate',
+            'enforcement.view_assignments', 'enforcement.issue_warning',
+            'enforcement.escalation.approve', 'enforcement.workflow.advance',
             'enforcement.org.recommend',
             'payments.view_queue', 'payments.view_history',
             'staff.view', 'staff.view_performance',
             'reports.view', 'reports.export', 'me.view', 'notifications.view', 'audit.view',
             'targets.view', 'targets.create', 'targets.edit', 'targets.refresh',
             'gps.view', 'gps.update', 'enforcement.org.manage', 'enforcement.org.recommend',
+            'performance.view', 'performance.revenue_target.manage', 'performance.export',
         ]);
         $this->role('Enforcement Supervisor', 'ENF', 'team', [
             'dashboard.view_section', 'dashboard.view_own',
@@ -282,6 +290,7 @@ class ConfigurationSeeder extends Seeder
             'staff.view', 'staff.view_performance', 'reports.view', 'notifications.view',
             'gps.view', 'gps.approve', 'gps.review',
             'enforcement.org.recommend',
+            'performance.view',
         ]);
         $this->role('M&E Officer', 'ENF', 'division', [
             'dashboard.view_division', 'dashboard.view_section', 'dashboard.view_own',
@@ -295,11 +304,12 @@ class ConfigurationSeeder extends Seeder
             'reports.view', 'reports.export', 'me.view', 'me.create', 'me.respond', 'me.close',
             'me.assign_walkin', 'me.reassign', 'me.revise', 'me.flag_data_quality', 'me.review',
             'notifications.view', 'audit.view', 'targets.view',
+            'performance.view', 'performance.export',
             'gps.view',
         ]);
         $this->role('Enforcement Officer', 'ENF', 'own', [
             'dashboard.view_own',
-            'tasks.view_own', 'tasks.view_history', 'tasks.complete', 'tasks.escalate',
+            'tasks.view_own', 'tasks.view_history', 'tasks.complete',
             'enforcement.bill_delivery', 'enforcement.visit', 'enforcement.payment_followup',
             'enforcement.record_visit', 'enforcement.upload_evidence',
             'payments.claim',
@@ -315,6 +325,7 @@ class ConfigurationSeeder extends Seeder
             'staff.view', 'staff.view_performance',
             'reports.view', 'me.view', 'notifications.view', 'audit.view',
             'targets.view', 'targets.create', 'targets.edit', 'targets.refresh',
+            'performance.view', 'performance.revenue_target.manage', 'performance.export',
         ]);
         // View-only across the staff they supervise, full conduct on their own records.
         // The team scope let them open, edit and assess a colleague's valuation, which

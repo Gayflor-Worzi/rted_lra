@@ -565,8 +565,7 @@ class PropertyRecordExportTest extends TestCase
         Storage::fake('local');
         $this->storePhoto('discovery-evidence/ND-SECURE/ok.jpg', 400, 300);
 
-        $this->act('account.officer@test.lra');
-        $discovery = $this->aDiscovery('SECURE');
+        $discovery = $this->aDiscovery('SECURE', 'val.officer@test.lra');
 
         // One genuine photograph, to prove the guard refuses the escapes without
         // refusing everything.
@@ -666,7 +665,7 @@ class PropertyRecordExportTest extends TestCase
         $html = $this->renderDocument('valuation', $valuation->id);
 
         foreach ([
-            'PROPERTY VALUATION ASSESSMENT RECORD',
+            'PROPERTY VALUATION ASSESSMENT REPORT',
             'COPY OF RECORD',
             'Property identification',
             'Owner',
@@ -687,6 +686,30 @@ class PropertyRecordExportTest extends TestCase
 
         $this->assertStringContainsString('6.310556', $html);
         $this->assertStringContainsString('-10.804444', $html);
+        $this->assertStringNotContainsString('Manager and AC review', $html);
+        $this->assertStringNotContainsString('Manager remarks', $html);
+        $this->assertStringNotContainsString('AC remarks', $html);
+    }
+
+    public function test_residential_assessment_exports_use_the_correct_tax_rate(): void
+    {
+        $valuation = $this->aValuationOwnedBy($this->theOfficer(), 'RES-TAX');
+        $valuation->update([
+            'property_classification' => 'Residential',
+            'reassessed_value' => 45000,
+            'assessed_value' => 45000,
+            'applicable_tax_rate' => 0.025,
+            'annual_tax' => 11.25,
+            'total_tax_payable' => 11.25,
+        ]);
+
+        $this->act('val.manager@test.lra');
+        $payload = app(PropertyRecordBuilder::class)->build('valuation', $valuation->id, auth()->user());
+        $values = collect($payload['value'])->pluck('value', 'label');
+
+        $this->assertSame('0.25%', $values['Applicable tax rate']);
+        $this->assertSame('US$ 112.50', $values['Annual tax']);
+        $this->assertSame('US$ 112.50', $values['Total tax payable']);
     }
 
     /**
@@ -891,7 +914,7 @@ class PropertyRecordExportTest extends TestCase
 
         $this->act('val.manager@test.lra');
         $this->assertStringContainsString(
-            'PROPERTY VALUATION ASSESSMENT RECORD',
+            'PROPERTY VALUATION ASSESSMENT REPORT',
             $this->renderDocument('valuation', $assessment->id)
         );
         $this->assertStringContainsString(
@@ -931,9 +954,9 @@ class PropertyRecordExportTest extends TestCase
     }
 
     /** A discovery created through the real API by the officer who owns it. */
-    private function aDiscovery(string $suffix): PropertyDiscovery
+    private function aDiscovery(string $suffix, string $ownerEmail = 'account.officer@test.lra'): PropertyDiscovery
     {
-        $this->act('account.officer@test.lra');
+        $this->act($ownerEmail);
         $id = $this->postJson('/api/v1/discoveries', $this->discoveryPayload($suffix))
             ->assertCreated()->json('data.id');
 
@@ -1001,8 +1024,7 @@ class PropertyRecordExportTest extends TestCase
                 $this->markTestSkipped('This platform will not let the test process create a directory link.');
             }
 
-            $this->act('account.officer@test.lra');
-            $discovery = $this->aDiscovery('LINKED');
+            $discovery = $this->aDiscovery('LINKED', 'val.officer@test.lra');
             $discovery->evidence()->create([
                 'evidence_type' => PropertyDiscoveryEvidence::TYPE_PROPERTY_PHOTO,
                 'sequence_no' => 1,
@@ -1345,7 +1367,7 @@ class PropertyRecordExportTest extends TestCase
         $payload = app(PropertyRecordBuilder::class)->build('valuation', $valuation->id, auth()->user());
 
         $this->assertSame('valuation_assessment', $payload['record_type']);
-        $this->assertSame('PROPERTY VALUATION ASSESSMENT RECORD', $payload['title']);
+        $this->assertSame('PROPERTY VALUATION ASSESSMENT REPORT', $payload['title']);
         $this->assertFalse($payload['is_reassessment']);
     }
 

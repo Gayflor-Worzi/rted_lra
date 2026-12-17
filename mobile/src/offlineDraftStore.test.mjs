@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { deleteDraft, getDraft, listDrafts, saveDraft } from './offlineDraftStore.mjs'
+import { deleteDraft, getDraft, listDrafts, saveDraft, shouldRestoreDraft } from './offlineDraftStore.mjs'
 
 describe('encrypted offline draft ownership', () => {
   let connection
@@ -30,6 +30,29 @@ describe('encrypted offline draft ownership', () => {
   })
 
   afterEach(() => connection.close())
+
+  it('restores a saved draft only if the user has not edited during hydration', () => {
+    assert.equal(shouldRestoreDraft({
+      hasUserEdited: false,
+      currentValue: '{"owner":"initial"}',
+      initialValue: '{"owner":"initial"}',
+    }), true)
+    assert.equal(shouldRestoreDraft({
+      hasUserEdited: true,
+      currentValue: '{"owner":"typed"}',
+      initialValue: '{"owner":"initial"}',
+    }), false)
+    assert.equal(shouldRestoreDraft({
+      hasUserEdited: true,
+      currentValue: '{"owner":"initial"}',
+      initialValue: '{"owner":"initial"}',
+    }), false)
+    assert.equal(shouldRestoreDraft({
+      hasUserEdited: false,
+      currentValue: '{"owner":"typed"}',
+      initialValue: '{"owner":"initial"}',
+    }), false)
+  })
 
   it('keeps drafts account-scoped and preserves them until explicit deletion', async () => {
     await saveDraft(db, 'account-a', 'receipt:task-1', { receipt_number: 'REC-1', photo: 'encrypted-payload' })

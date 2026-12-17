@@ -58,7 +58,8 @@ class PropertyRecordExportController extends Controller
         try {
             $html = view('property-record.document', [
                 'record' => $record,
-                'agency' => config('app.name'),
+                'agency' => 'Liberia Revenue Authority · Domestic Tax Department · RETD',
+                'logo_data_uri' => $this->logoDataUri(),
             ])->render();
 
             // The renderer is resolved per document rather than injected, and the
@@ -78,12 +79,12 @@ class PropertyRecordExportController extends Controller
                 // Page margins are declared once, in the shared stylesheet's @page
                 // rule, so the PDF and the browser print layout cannot disagree about
                 // them. These values restate that rule for the renderer's defaults.
-                'margin_top' => 11,
-                'margin_right' => 11,
+                'margin_top' => 8,
+                'margin_right' => 8,
                 // The bottom margin is deeper than the rest because the footer sits
                 // inside it; see the @page rule in property-record.partials.styles.
-                'margin_bottom' => 16,
-                'margin_left' => 11,
+                'margin_bottom' => 12,
+                'margin_left' => 8,
                 // The document is self-contained by design: photographs are inlined
                 // as data URIs and the coordinate locator is drawn server-side.
                 // Refusing remote assets means the renderer can never reach out for a
@@ -146,7 +147,8 @@ class PropertyRecordExportController extends Controller
         try {
             $html = view('property-record.print', [
                 'record' => $record,
-                'agency' => config('app.name'),
+                'agency' => 'Liberia Revenue Authority · Domestic Tax Department · RETD',
+                'logo_data_uri' => $this->logoDataUri(),
             ])->render();
         } catch (Throwable $e) {
             Log::error('Property record print view failed', [
@@ -228,6 +230,14 @@ class PropertyRecordExportController extends Controller
      * two would be indistinguishable in the trail, and "who printed what" is a
      * question an audit is asked often enough to be worth answering exactly.
      */
+    private function logoDataUri(): ?string
+    {
+        $path = public_path('assets/lra-logo.png');
+
+        return is_file($path)
+            ? 'data:image/png;base64,'.base64_encode(file_get_contents($path))
+            : null;
+    }
     private function audited(
         Request $request,
         Model $auditable,

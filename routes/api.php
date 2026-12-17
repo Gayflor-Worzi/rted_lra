@@ -1,30 +1,35 @@
 <?php
 
 use App\Http\Controllers\Api\AccountTaskController;
+use App\Http\Controllers\Api\AdminPasswordRecoveryController;
 use App\Http\Controllers\Api\AnalyticsController;
 use App\Http\Controllers\Api\AssistantCommissionerDashboardController;
 use App\Http\Controllers\Api\AssistantCommissionerTaskController;
 use App\Http\Controllers\Api\AuditController;
-use App\Http\Controllers\Api\AdminPasswordRecoveryController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BillRegisterController;
 use App\Http\Controllers\Api\DashboardController;
 use App\Http\Controllers\Api\DashboardDataController;
 use App\Http\Controllers\Api\DiscoveryController;
 use App\Http\Controllers\Api\EnforcementController;
+use App\Http\Controllers\Api\EnforcementEscalationController;
 use App\Http\Controllers\Api\EnforcementOrganizationController;
 use App\Http\Controllers\Api\EvidenceController;
 use App\Http\Controllers\Api\GpsController;
-use App\Http\Controllers\Api\ManagerDashboardController;
 use App\Http\Controllers\Api\ManagementPerformanceController;
+use App\Http\Controllers\Api\ManagerDashboardController;
 use App\Http\Controllers\Api\MEController;
 use App\Http\Controllers\Api\NotificationsController;
 use App\Http\Controllers\Api\OfficerDashboardController;
 use App\Http\Controllers\Api\PaymentsController;
 use App\Http\Controllers\Api\PropertyRecordExportController;
 use App\Http\Controllers\Api\ReportsController;
+use App\Http\Controllers\Api\RevenuePerformanceController;
 use App\Http\Controllers\Api\RolesController;
+use App\Http\Controllers\Api\SavedReportConfigurationController;
+use App\Http\Controllers\Api\SectionPerformanceController;
 use App\Http\Controllers\Api\SectionsController;
+use App\Http\Controllers\Api\StaffRosterController;
 use App\Http\Controllers\Api\SyncController;
 use App\Http\Controllers\Api\TargetsController;
 use App\Http\Controllers\Api\TaskController;
@@ -113,6 +118,9 @@ Route::prefix('v1')->middleware(['auth:sanctum'])->group(function () {
         Route::get('/users/{user}/effective-permissions', [UsersController::class, 'effectivePermissions']);
         Route::put('/users/{user}/permissions', [UsersController::class, 'setPermissions']);
 
+        // Neutral, read-only Team Leads & Officers roster (no staff/organization mutation).
+        Route::get('/roster', [StaffRosterController::class, 'index']);
+
         // RBAC administration
         Route::get('/admin/roles', [RolesController::class, 'index']);
         Route::get('/admin/permission-catalog', [RolesController::class, 'permissions']);
@@ -143,6 +151,11 @@ Route::prefix('v1')->middleware(['auth:sanctum'])->group(function () {
         Route::post('/tasks/{task}/advance', [TaskController::class, 'advance']);
         Route::get('/tasks/{task}/engagements', [TaskController::class, 'engagements']);
         Route::post('/tasks/{task}/engagements', [TaskController::class, 'recordEngagement']);
+        Route::post('/tasks/{task}/enforcement-activities', [EnforcementController::class, 'recordActivity']);
+        Route::get('/enforcement/escalation-requests', [EnforcementEscalationController::class, 'index']);
+        Route::post('/tasks/{task}/escalation-requests', [EnforcementEscalationController::class, 'store']);
+        Route::post('/enforcement/escalation-requests/{escalationRequest}/approve', [EnforcementEscalationController::class, 'approve']);
+        Route::post('/enforcement/escalation-requests/{escalationRequest}/reject', [EnforcementEscalationController::class, 'reject']);
 
         // Dashboard
         Route::get('/dashboard/my', [DashboardController::class, 'my']);
@@ -210,6 +223,19 @@ Route::prefix('v1')->middleware(['auth:sanctum'])->group(function () {
         Route::post('/targets/{target}/approve', [TargetsController::class, 'approve']);
         Route::post('/targets/refresh/{target?}', [TargetsController::class, 'refresh']);
 
+        // Unified Performance
+        Route::get('/performance/revenue', [RevenuePerformanceController::class, 'summary']);
+        Route::get('/performance/revenue/drill', [RevenuePerformanceController::class, 'drill']);
+        Route::get('/performance/revenue/payment-register', [RevenuePerformanceController::class, 'paymentRegister']);
+        Route::get('/performance/sections', [SectionPerformanceController::class, 'index']);
+        Route::post('/performance/section-targets', [SectionPerformanceController::class, 'store']);
+        Route::put('/performance/section-targets/{target}', [SectionPerformanceController::class, 'update']);
+        Route::post('/performance/section-targets/{target}/approve', [SectionPerformanceController::class, 'approve']);
+        Route::post('/performance/section-targets/{target}/archive', [SectionPerformanceController::class, 'archive']);
+        Route::get('/revenue-targets', [RevenuePerformanceController::class, 'targetIndex']);
+        Route::post('/revenue-targets', [RevenuePerformanceController::class, 'storeTarget']);
+        Route::post('/revenue-targets/{target}/approve', [RevenuePerformanceController::class, 'approveTarget']);
+        Route::post('/revenue-targets/{target}/archive', [RevenuePerformanceController::class, 'archiveTarget']);
         // Notifications
         Route::get('/notifications', [NotificationsController::class, 'index']);
         Route::get('/notifications/unread-count', [NotificationsController::class, 'unreadCount']);
@@ -225,8 +251,9 @@ Route::prefix('v1')->middleware(['auth:sanctum'])->group(function () {
         Route::post('/enforcement/discover', [EnforcementController::class, 'discover']);
         Route::post('/enforcement/submit-receipt', [EnforcementController::class, 'submitReceipt']);
 
-        // Sync ledger (offline-first field submissions)
+        // Sync ledger (offline-first field submissions) and workspace download
         Route::get('/sync/transactions', [SyncController::class, 'transactions']);
+        Route::get('/sync/workspace', [SyncController::class, 'workspace']);
 
         // GPS / property location
         Route::get('/gps/capture-context/{propertyId}', [GpsController::class, 'captureContext']);
@@ -301,6 +328,10 @@ Route::prefix('v1')->middleware(['auth:sanctum'])->group(function () {
         Route::post('/appeals/{appeal}/decide', [MEController::class, 'decideAppeal']);
 
         // Reports
+        Route::get('/reports/saved', [SavedReportConfigurationController::class, 'index']);
+        Route::post('/reports/saved', [SavedReportConfigurationController::class, 'store']);
+        Route::put('/reports/saved/{savedReport}', [SavedReportConfigurationController::class, 'update']);
+        Route::delete('/reports/saved/{savedReport}', [SavedReportConfigurationController::class, 'destroy']);
         Route::get('/reports/bills', [ReportsController::class, 'bills']);
         Route::get('/reports/collections', [ReportsController::class, 'collections']);
         Route::get('/reports/enforcement', [ReportsController::class, 'enforcement']);

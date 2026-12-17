@@ -1,79 +1,38 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import api, { unwrap, errMsg } from '../api'
 import { useAuth } from '../auth'
-import { Card, Badge, Spinner, ErrorBox, Btn, Input, PageTitle, SuccessBox, fmtDate, fmtMoney, roleName } from '../ui'
-import { TARGET_METRICS, TARGET_FREQUENCIES, targetMetricLabel } from '../lib/constants'
+import { Card, Badge, Spinner, ErrorBox, Btn, SuccessBox, fmtDate, fmtMoney } from '../ui'
+import { targetMetricLabel } from '../lib/constants'
 
 const STATUS_TONE = { Approved: 'green', Draft: 'slate', Archived: 'slate' }
 
-const Field = ({ label, value, onChange, ph, type = 'text', options, step, min }) => (
-  <div>
-    <label className="block text-xs font-semibold text-slate-600 mb-1.5">{label}</label>
-    {type === 'select' ? (
-      <select className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white" value={value} onChange={onChange}>
-        {options.map((o) => <option key={o} value={o}>{o}</option>)}
-      </select>
-    ) : (
-      <Input className="w-full" type={type} step={step} min={min} value={value} onChange={onChange} placeholder={ph} />
-    )}
-  </div>
-)
-
-export default function Targets() {
+export default function Targets({ savedTarget }) {
   const { can } = useAuth()
   const [rows, setRows] = useState(null)
-  const [users, setUsers] = useState([])
   const [err, setErr] = useState('')
+  const [loading, setLoading] = useState(true)
   const [notice, setNotice] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [openNew, setOpenNew] = useState(false)
   const [filters, setFilters] = useState({ section: '', status: '' })
-  const [form, setForm] = useState({
-    user_id: '', section: '', metric: '', target_value: '', measurement_unit: '',
-    frequency: 'Monthly', start_date: '', end_date: '', period: '',
-  })
 
-  const canCreate = can('targets.create')
   const canApprove = can('targets.approve')
   const canRefresh = can('targets.refresh')
 
-  const load = () => {
+  const load = useCallback(() => {
     const params = {}
     if (filters.section) params.section = filters.section
     if (filters.status) params.status = filters.status
+    setErr('')
+    setLoading(true)
     return api.get('/targets', { params })
       .then((r) => setRows(unwrap(r).data))
       .catch((ex) => setErr(errMsg(ex)))
-  }
-  useEffect(() => { load() }, [filters]) // eslint-disable-line react-hooks/exhaustive-deps
+      .finally(() => setLoading(false))
+  }, [filters])
+  useEffect(() => { load() }, [load, savedTarget])
+
   useEffect(() => {
-    api.get('/users', { params: { per_page: 200 } }).then((r) => setUsers(unwrap(r).data.data)).catch(() => {})
-  }, [])
-
-  const set = (k) => (e) => setForm({ ...form, [k]: e.target.value })
-
-  const create = async (e) => {
-    e.preventDefault()
-    setErr(''); setNotice(''); setBusy(true)
-    try {
-      await api.post('/targets', {
-        user_id: form.user_id,
-        section: form.section || undefined,
-        metric: form.metric,
-        target_value: form.target_value,
-        measurement_unit: form.measurement_unit || undefined,
-        frequency: form.frequency,
-        start_date: form.start_date || undefined,
-        end_date: form.end_date || undefined,
-        period: form.period || undefined,
-      })
-      setNotice('Target created and pending approval.')
-      setOpenNew(false)
-      setForm({ user_id: '', section: '', metric: '', target_value: '', measurement_unit: '', frequency: 'Monthly', start_date: '', end_date: '', period: '' })
-      load()
-    } catch (ex) { setErr(errMsg(ex)) }
-    setBusy(false)
-  }
+    if (savedTarget?.type === 'staff') setNotice('Target created and pending approval.')
+  }, [savedTarget])
 
   const act = async (fn, msg) => {
     setErr(''); setNotice('')
@@ -86,55 +45,10 @@ export default function Targets() {
 
   const list = rows?.data || []
 
-  // Metric groups, flattened for the dropdown with optgroup labels.
-  const metricGroups = Object.entries(TARGET_METRICS)
-
   return (
     <div className="space-y-4">
-      <PageTitle sub="Staff performance indicators — set targets, then refresh achieved values from the operational records."
-        right={canCreate && <Btn onClick={() => setOpenNew((v) => !v)}>{openNew ? 'Close form' : '+ New target'}</Btn>}>
-        Staff Targets
-      </PageTitle>
-
       <ErrorBox error={err} />
       <SuccessBox>{notice}</SuccessBox>
-
-      {openNew && canCreate && (
-        <Card title="Set a performance target">
-          <form onSubmit={create} className="space-y-4">
-            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1.5">Staff member *</label>
-                <select className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white" required value={form.user_id} onChange={set('user_id')}>
-                  <option value="">Select staff…</option>
-                  {users.map((u) => <option key={u.id} value={u.id}>{u.full_name} — {roleName(u) || u.email}</option>)}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 mb-1.5">Metric *</label>
-                <select className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white" required value={form.metric} onChange={set('metric')}>
-                  <option value="">Select metric…</option>
-                  {metricGroups.map(([group, items]) => (
-                    <optgroup key={group} label={group}>
-                      {items.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-                    </optgroup>
-                  ))}
-                </select>
-              </div>
-              <Field label="Target value *" value={form.target_value} onChange={set('target_value')} type="number" step="0.01" min="0" ph="e.g. 40" />
-              <Field label="Measurement unit" value={form.measurement_unit} onChange={set('measurement_unit')} ph="e.g. bills / visits / USD" />
-              <Field label="Frequency" type="select" options={TARGET_FREQUENCIES} value={form.frequency} onChange={set('frequency')} />
-              <Field label="Period (e.g. 2026)" value={form.period} onChange={set('period')} ph="e.g. 2026 or 2026-03" />
-              <Field label="Start date" type="date" value={form.start_date} onChange={set('start_date')} />
-              <Field label="End date" type="date" value={form.end_date} onChange={set('end_date')} />
-              <Field label="Section (optional)" value={form.section} onChange={set('section')} ph="e.g. Enforcement" />
-            </div>
-            <div className="flex justify-end">
-              <Btn type="submit" disabled={busy}>{busy ? 'Saving…' : 'Create target'}</Btn>
-            </div>
-          </form>
-        </Card>
-      )}
 
       {/* Filters + bulk refresh */}
       <div className="flex flex-wrap items-end gap-3">
@@ -163,7 +77,12 @@ export default function Targets() {
         )}
       </div>
 
-      {!rows ? <Spinner label="Loading targets…" /> : list.length === 0 ? (
+      {loading ? <Spinner label="Loading targets…" /> : !rows && err ? (
+        <Card title="Targets">
+          <p className="text-sm text-slate-500">Targets could not be loaded.</p>
+          <div className="mt-3"><Btn onClick={() => load()}>Retry</Btn></div>
+        </Card>
+      ) : list.length === 0 ? (
         <Card title="Targets"><p className="text-sm text-slate-400">No targets found.</p></Card>
       ) : (
         <Card title={`Targets (${rows.total})`}>

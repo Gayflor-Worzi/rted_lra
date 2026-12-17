@@ -3,6 +3,9 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\EnforcementEscalationRequest;
+use App\Models\EnforcementLegalReferral;
+use App\Models\EnforcementVisit;
 use App\Models\EvidencePhoto;
 use App\Models\Notification;
 use App\Models\PropertyBill;
@@ -11,6 +14,9 @@ use App\Models\TaskEngagement;
 use App\Models\User;
 use App\Services\AssignmentEligibilityService;
 use App\Services\AuditService;
+use App\Services\EnforcementOrganizationService;
+use App\Services\EnforcementTaskScopeService;
+use App\Services\EscalationService;
 use App\Services\SectionWorkspaceService;
 use App\Services\SyncService;
 use App\Services\TaskService;
@@ -18,6 +24,7 @@ use App\Services\TaskWorkflowService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
 
 class TaskController extends Controller
@@ -26,6 +33,7 @@ class TaskController extends Controller
         private readonly TaskWorkflowService $workflow,
         private readonly TaskService $tasks,
         private readonly SyncService $sync,
+        private readonly EnforcementTaskScopeService $enforcementScope,
     ) {}
 
     public function index(Request $request)
@@ -55,12 +63,13 @@ class TaskController extends Controller
         if ($user->canPermission('tasks.view_division')) {
             $allowedViews[] = 'all';
         }
-        // enforcement.view_assignments is the read-level enforcement register
-        // right: holders (M&E, Enforcement supervisors/managers, the Account
-        // Manager) may browse the whole enforcement workspace — including
-        // unassigned cases — but remain non-operators that can never assign.
+        // The register permission grants access to the view, not an exemption
+        // from the actor's organizational task scope.
         if ($workspace === 'enforcement' && $user->canPermission('enforcement.view_assignments')) {
             $allowedViews[] = 'all';
+        }
+        if ($workspace === 'enforcement' && $this->enforcementScope->isTeamLead($user)) {
+            $allowedViews[] = 'team';
         }
 
         $view = $request->query('view');
@@ -78,7 +87,9 @@ class TaskController extends Controller
                     // Respect the caller's data scope: team-scope users see
                     // themselves + their direct reports; section-scope managers
                     // see every active staff member in their section.
-                    $user->applyScope($query, 'assigned_to');
+                    if ($workspace !== 'enforcement') {
+                        $user->applyScope($query, 'assigned_to');
+                    }
                     break;
                 case 'unassigned':
                     $query->whereNull('assigned_to');
@@ -133,6 +144,10 @@ class TaskController extends Controller
                 SectionWorkspaceService::label($workspace).' workspace is outside your scope.'
             );
             $query->whereIn('tasks.task_type', SectionWorkspaceService::types($workspace));
+        }
+
+        if ($workspace === 'enforcement') {
+            $this->enforcementScope->apply($query, $user, $view === 'unassigned' || $view === 'all');
         }
 
         if ($request->boolean('active')) {
@@ -257,7 +272,22 @@ class TaskController extends Controller
         ]), 403, 'Missing permission to view your tasks.');
 
         $query = Task::where('assigned_to', $request->user()->id)
-            ->with(['assignedTo:id,full_name', 'engagements.officer:id,full_name']);
+            ->with(['assignedTo:id,full_name', 'engagements.officer:id,full_name', 'engagements.visit']);
+
+        // Optional workspace filter for shared personal-task surfaces (e.g. the
+        // Enforcement Follow-ups tab). The workspace registry stays authoritative:
+        // requesting a workspace the caller cannot view is refused, and the result
+        // is restricted to that workspace's own task types.
+        $workspace = $request->query('workspace');
+        if ($workspace !== null && $workspace !== '') {
+            abort_unless(in_array($workspace, SectionWorkspaceService::all(), true), 422, 'Unknown workspace.');
+            abort_unless(
+                SectionWorkspaceService::canViewWorkspace($user, $workspace),
+                403,
+                SectionWorkspaceService::label($workspace).' workspace is outside your scope.'
+            );
+            $query->whereIn('tasks.task_type', SectionWorkspaceService::types($workspace));
+        }
 
         if ($request->query('active')) {
             $query->whereNotIn('status', Task::COMPLETED_STATUSES);
@@ -279,7 +309,7 @@ class TaskController extends Controller
         return response()->json(['data' => $rows]);
     }
 
-    public function show(Task $task)
+    public function show(Request $request, Task $task)
     {
         abort_unless($this->canSee($task), 403, 'Task outside your data scope.');
 
@@ -288,6 +318,7 @@ class TaskController extends Controller
             'assignedBy:id,full_name',
             'history',
             'engagements.officer:id,full_name',
+            'engagements.visit.photos',
         ]);
 
         if ($task->reference_type === 'property_bill') {
@@ -298,6 +329,11 @@ class TaskController extends Controller
                 'bill.verifications.verifier:id,full_name',
             ]);
         }
+
+        $task->setAttribute(
+            'available_formal_actions',
+            $this->availableFormalActions($task, $request->user()),
+        );
 
         $task->setRelation('billEvidence', EvidencePhoto::query()
             ->where('task_id', $task->id)
@@ -317,29 +353,35 @@ class TaskController extends Controller
 
         abort_unless($this->canSee($task), 403, 'Task outside your data scope.');
 
-        $perm = $this->transitionPermission($task);
-        $allowed = $perm === 'tasks.escalate'
-            ? $user->hasAnyPermission(['tasks.escalate', 'enforcement.escalate'])
-            : $user->canPermission($perm);
-        abort_unless($allowed, 403, 'Missing permission for this transition.');
-
         $data = $request->validate([
             'to_status' => ['required', Rule::in(Task::STATUSES)],
             'action' => 'required|string|max:60',
             'remarks' => 'nullable|string|max:2000',
         ]);
 
+        abort_if(
+            $data['action'] === 'escalate'
+                || in_array($data['to_status'], ['30-Day Warning', '72-Hour Warning', 'Escalated'], true),
+            403,
+            'Escalation states require an approved escalation request.'
+        );
+        abort_if(
+            $data['to_status'] === 'Closed'
+                && $task->reference_type === 'property_bill'
+                && in_array($task->task_type, [Task::TYPE_BILL_DELIVERY, Task::TYPE_PAYMENT_FOLLOWUP], true),
+            403,
+            'Enforcement bill closure requires an approved escalation request.'
+        );
+
+        $perm = $this->transitionPermission($data['to_status'], $data['action']);
+        $allowed = $user->canPermission($perm);
+        abort_unless($allowed, 403, 'Missing permission for this transition.');
+
         if ($task->status === 'Closed') {
             return response()->json(['message' => 'Task is closed and cannot transition.'], 422);
         }
 
         $bill = $task->reference_type === 'property_bill' ? PropertyBill::find($task->reference_id) : null;
-
-        // 72-HOUR DEMAND is a time-gated escalation — the 30-day notice must have
-        // elapsed (or a manager with enforcement.escalation_override approves).
-        if ($data['to_status'] === '72-Hour Warning' && $data['action'] !== 'auto') {
-            $this->assertSeventyTwoHourEligible($bill, $user);
-        }
 
         $old = $task->only(['status']);
 
@@ -396,7 +438,7 @@ class TaskController extends Controller
         $toStatus = in_array($fromStatus, ['Logged', 'Awaiting Assignment'], true) ? 'Assigned' : $fromStatus;
         $billDistrict = null;
         if ($task->task_type === Task::TYPE_BILL_DELIVERY) {
-            $membership = app(\App\Services\EnforcementOrganizationService::class)->authorizeBillAssignment($user, $assignee, $task);
+            $membership = app(EnforcementOrganizationService::class)->authorizeBillAssignment($user, $assignee, $task);
             if ($task->reference_type === 'property_bill') {
                 $billDistrict = $membership->primary_district_id;
             }
@@ -447,7 +489,7 @@ class TaskController extends Controller
     {
         abort_unless($this->canSee($task), 403, 'Task outside your data scope.');
 
-        $rows = $task->engagements()->with('officer:id,full_name')->get();
+        $rows = $task->engagements()->with(['officer:id,full_name', 'visit.photos'])->get();
 
         return response()->json(['data' => $rows->map(fn ($e) => $this->presentEngagement($e))->values()]);
     }
@@ -457,10 +499,114 @@ class TaskController extends Controller
     {
         $user = $request->user();
         abort_unless($this->canSee($task), 403, 'Task outside your data scope.');
-        abort_unless($user->hasAnyPermission([
-            'tasks.complete', 'tasks.assign', 'tasks.reassign', 'tasks.escalate',
-            'enforcement.record_visit', 'me.view', 'payments.verify',
-        ]), 403, 'Missing permission for this engagement.');
+        $isEnforcementTask = SectionWorkspaceService::workspaceForType($task->task_type)
+            === SectionWorkspaceService::ENFORCEMENT;
+        $canRecordEngagement = $isEnforcementTask
+            ? $user->hasAnyPermission(['enforcement.record_visit', 'enforcement.visit', 'enforcement.payment_followup'])
+            : ($user->hasAnyPermission([
+                'tasks.complete', 'tasks.assign', 'tasks.reassign', 'payments.verify',
+            ]) || $user->canPermission('me.view'));
+        abort_unless($canRecordEngagement, 403, 'Missing permission for this engagement.');
+        if ($isEnforcementTask) {
+            $legacy = $request->validate([
+                'engagement_type' => ['required', Rule::in(TaskEngagement::TYPES)],
+                'outcome' => 'nullable|string|max:80',
+                'notes' => 'nullable|string|max:2000',
+                'occurred_at' => 'nullable|date',
+                'local_transaction_id' => 'required|string|max:80',
+                'recipient_name' => 'nullable|string|max:255',
+                'recipient_capacity' => 'nullable|string|max:100',
+                'recipient_contact' => 'nullable|string|max:100',
+                'delivery_outcome' => ['nullable', Rule::in(['Delivered', 'Not Delivered'])],
+                'delivery_failure_code' => ['nullable', Rule::in([
+                    EnforcementVisit::DELIVERY_RETURNED,
+                    EnforcementVisit::DELIVERY_UNDELIVERED,
+                    EnforcementVisit::DELIVERY_NOT_MAILABLE,
+                ])],
+                'failure_reason' => 'nullable|string|max:1000',
+                'visit_outcome' => 'nullable|string|max:60',
+                'payment_commitment' => 'nullable|boolean',
+                'promised_payment_date' => 'nullable|date',
+                'next_action' => 'nullable|string|max:255',
+                'next_followup_date' => 'nullable|date',
+                'gps_lat' => 'nullable|numeric|between:-90,90',
+                'gps_lng' => 'nullable|numeric|between:-180,180',
+                'gps_accuracy' => 'nullable|numeric|min:0',
+                'gps_captured_at' => 'nullable|date',
+                'proof_photo' => 'nullable|string',
+                'photo_type' => 'nullable|string|max:40',
+            ]);
+
+            $category = match ($legacy['engagement_type']) {
+                TaskEngagement::TYPE_DELIVERY_ATTEMPT,
+                TaskEngagement::TYPE_BILL_DELIVERED => 'bill_delivery',
+                TaskEngagement::TYPE_FOLLOW_UP => 'follow_up',
+                TaskEngagement::TYPE_NOTE => 'note',
+                TaskEngagement::TYPE_PHYSICAL_VISIT => 'physical_visit',
+                TaskEngagement::TYPE_TELEPHONE_ENGAGEMENT => 'telephone_engagement',
+                TaskEngagement::TYPE_MESSAGE_ENGAGEMENT => 'message_engagement',
+                TaskEngagement::TYPE_PAYMENT_FOLLOW_UP => 'payment_follow_up',
+                default => null,
+            };
+            abort_if(
+                $category === null,
+                422,
+                'This legacy activity type is not an officer-entered activity. Submit it through its dedicated workflow.',
+            );
+
+            $outcome = strtolower(str_replace([' ', '-'], '_', trim((string) ($legacy['outcome'] ?? ''))));
+            if ($category === 'bill_delivery') {
+                if (empty($legacy['delivery_outcome']) && $legacy['engagement_type'] === TaskEngagement::TYPE_BILL_DELIVERED) {
+                    abort_if(
+                        $outcome !== 'delivered' || empty($legacy['recipient_name']),
+                        422,
+                        'Legacy successful delivery needs the Delivered outcome and a recipient name.',
+                    );
+                    $legacy['delivery_outcome'] = 'Delivered';
+                }
+                abort_if(
+                    empty($legacy['delivery_outcome']),
+                    422,
+                    'Legacy delivery activity needs a delivery outcome. Reopen it and select Delivered or Not Delivered.',
+                );
+                if ($legacy['delivery_outcome'] === 'Not Delivered') {
+                    abort_if(
+                        empty($legacy['delivery_failure_code']) || empty($legacy['failure_reason']),
+                        422,
+                        'Legacy unsuccessful delivery needs a failure category and reason. Reopen it to complete these fields.',
+                    );
+                }
+                $legacy['visit_status'] = $legacy['visit_outcome'] ?? ($legacy['delivery_outcome'] === 'Delivered' ? 'Visited - Delivered' : 'Delivery Attempt');
+            } elseif ($category === 'physical_visit') {
+                if (empty($legacy['visit_outcome']) && in_array($legacy['outcome'] ?? null, [
+                    'Visited - Payment Follow-up',
+                    'Premises Locked',
+                    'Business Closed',
+                    'Subject Not Found',
+                    'Refused Service',
+                    'Follow-up Scheduled',
+                ], true)) {
+                    $legacy['visit_outcome'] = $legacy['outcome'];
+                }
+                abort_if(
+                    empty($legacy['visit_outcome']),
+                    422,
+                    'Legacy physical visit needs a visit outcome. Reopen it and select the visit result.',
+                );
+            } elseif (in_array($category, ['telephone_engagement', 'message_engagement', 'payment_follow_up'], true)) {
+                $legacy['contact_outcome'] = $outcome;
+            }
+
+            $request->merge([
+                'activity_category' => $category,
+                'legacy_engagement_type' => $legacy['engagement_type'],
+                'legacy_outcome' => $legacy['outcome'] ?? null,
+                ...$legacy,
+            ]);
+            $request->attributes->set('legacy_enforcement_activity_adapter', true);
+
+            return app(EnforcementController::class)->recordActivity($request, $task);
+        }
 
         $syncId = $this->sync->localId($request);
         if ($syncId && ($replay = $this->sync->findForReplay($user->id, $syncId))) {
@@ -502,14 +648,34 @@ class TaskController extends Controller
     public function advance(Request $request, Task $task)
     {
         $user = $request->user();
-        abort_unless($this->canSee($task), 403, 'Task outside your data scope.');
-        abort_unless($user->hasAnyPermission([
-            'tasks.complete', 'tasks.escalate', 'enforcement.escalate', 'enforcement.record_visit',
-        ]), 403, 'Missing permission to run this step.');
+        $result = DB::transaction(function () use ($task, $user) {
+            $lockedTask = Task::query()->whereKey($task->id)->lockForUpdate()->firstOrFail();
+            abort_unless($this->canSee($lockedTask), 403, 'Task outside your data scope.');
+            abort_unless(
+                $user->role?->name === 'Enforcement Manager'
+                    && $user->section?->code === 'ENF'
+                    && $user->canPermission('enforcement.workflow.advance')
+                    && $this->enforcementScope->canViewTask($lockedTask, $user),
+                403,
+                'Only an in-scope Enforcement Manager may run an eligible workflow step.'
+            );
 
-        abort_if($task->reference_type !== 'property_bill', 422, 'Advance runs on bill-linked tasks.');
+            abort_if($lockedTask->reference_type !== 'property_bill', 422, 'Advance runs on bill-linked tasks.');
+            $bill = PropertyBill::query()->whereKey($lockedTask->reference_id)->lockForUpdate()->firstOrFail();
+            abort_unless(
+                (int) $bill->tasks()->orderByDesc('id')->value('id') === (int) $lockedTask->id,
+                409,
+                'Only the current bill workflow task may be advanced.'
+            );
+            $eligibleAction = app(EscalationService::class)->evaluate($bill)['eligible_action'];
+            abort_if(
+                $eligibleAction,
+                409,
+                'This escalation action requires approval of a matching supervisor request.'
+            );
 
-        $result = $this->workflow->advanceTask($task, $user);
+            return $this->workflow->advanceTask($lockedTask, $user);
+        });
 
         $task = $task->fresh();
         $task->load([
@@ -517,6 +683,7 @@ class TaskController extends Controller
             'assignedBy:id,full_name',
             'history',
             'engagements.officer:id,full_name',
+            'engagements.visit.photos',
         ]);
 
         if ($task->reference_type === 'property_bill') {
@@ -562,6 +729,12 @@ class TaskController extends Controller
             return true;
         }
 
+        if (SectionWorkspaceService::workspaceForType($task->task_type) === SectionWorkspaceService::ENFORCEMENT
+            && ($user->role?->name === 'Enforcement Supervisor' || $this->enforcementScope->isTeamLead($user))) {
+            return AssignmentEligibilityService::canViewTaskType($user, $task->task_type)
+                && $this->enforcementScope->canViewTask($task, $user);
+        }
+
         if ($user->role?->name === 'Enforcement Supervisor'
             && $task->task_type === Task::TYPE_BILL_DELIVERY
             && $task->reference_type === 'property_bill'
@@ -594,23 +767,6 @@ class TaskController extends Controller
 
         // own
         return $task->assigned_to == $user->id || $task->assigned_by == $user->id;
-    }
-
-    private function assertSeventyTwoHourEligible(?PropertyBill $bill, User $user): void
-    {
-        if ($user->canPermission('enforcement.escalation_override')) {
-            return;
-        }
-
-        if (! $bill?->thirty_day_notice_date) {
-            abort(422, 'A 30-Day Warning must be recorded before the 72-Hour Demand can be issued.');
-        }
-
-        $elapsed = now()->startOfDay()->diffInDays(Carbon::parse($bill->thirty_day_notice_date)->startOfDay());
-
-        if ($elapsed < 30) {
-            abort(422, "72-Hour Demand not yet eligible — {$elapsed} days since the 30-day notice (30 required). Ask a manager to override.");
-        }
     }
 
     private function stampEscalationDates(Task $task, ?PropertyBill $bill): void
@@ -659,19 +815,39 @@ class TaskController extends Controller
             return null;
         }
 
+        $referral = Schema::hasTable('enforcement_legal_referrals')
+            ? EnforcementLegalReferral::query()->where('task_id', $task->id)->latest('id')->first()
+            : null;
+
         return [
             'delivery_date' => $bill->delivery_date?->toDateString(),
             'thirty_day_notice_date' => $bill->thirty_day_notice_date?->toDateString(),
             'final_notice_date' => $bill->final_notice_date?->toDateString(),
             'escalation_stage' => $bill->escalation_stage,
+            'legal_referral' => $referral ? [
+                'id' => $referral->id,
+                'referral_date' => $referral->referral_date?->toDateString(),
+                'destination' => $referral->destination,
+                'case_reference' => $referral->case_reference,
+                'referred_by' => $referral->referred_by,
+                'handover_status' => $referral->handover_status,
+                'handover_date' => $referral->handover_date?->toDateString(),
+                'recipient_department' => $referral->recipient_department,
+                'recipient_name' => $referral->recipient_name,
+                'acknowledged_at' => $referral->acknowledged_at?->toISOString(),
+                'acknowledgement_reference' => $referral->acknowledgement_reference,
+                'outcome_status' => $referral->outcome_status,
+                'outcome_received_date' => $referral->outcome_received_date?->toDateString(),
+                'outcome_source' => $referral->outcome_source,
+                'outcome_recorded_by' => $referral->outcome_recorded_by,
+                'outcome_notes' => $referral->outcome_notes,
+                'notes' => $referral->notes,
+            ] : null,
         ];
     }
 
-    private function transitionPermission(Task $task): string
+    private function transitionPermission(string $toStatus, string $action): string
     {
-        $action = request()->input('action');
-        $toStatus = request()->input('to_status');
-
         // Reopening a settled case is its own permission; never derivable from
         // the generic completion checklist.
         if ($action === 'reopen') {
@@ -694,15 +870,10 @@ class TaskController extends Controller
             return 'payments.verify';
         }
 
-        // Escalation ladder entries are gated by the escalation permission set.
-        if ($action === 'escalate' || in_array($toStatus, ['Escalated', '30-Day Warning', '72-Hour Warning'], true)) {
-            return 'tasks.escalate';
-        }
-
         return 'tasks.complete';
     }
 
-    private function present(Task $task): array
+    public function present(Task $task): array
     {
         $workflow = $this->workflow->descriptor($task);
 
@@ -783,10 +954,18 @@ class TaskController extends Controller
                 ? $task->billEvidence->map(fn ($ph) => [
                     'id' => $ph->id,
                     'photo_reference' => $ph->photo_reference,
+                    'source_type' => 'evidence_photo',
+                    'parent_record_type' => $ph->task_id ? 'task' : 'bill',
+                    'parent_record_id' => $ph->task_id ?: $ph->bill_id,
                     'photo_type' => $ph->photo_type,
-                    'file_path' => $ph->file_path,
                     'mime' => $ph->mime,
+                    'size_bytes' => $ph->size_bytes,
+                    'original_name' => $ph->original_name,
+                    'caption' => $ph->remarks,
                     'captured_at' => $ph->captured_at?->toISOString(),
+                    'uploaded_at' => $ph->uploaded_at?->toISOString(),
+                    'updated_at' => $ph->updated_at?->toISOString(),
+                    'download_url' => '/api/v1/evidence/photos/'.$ph->id.'/download',
                 ])->values()
                 : null,
             'escalation' => $task->reference_type === 'property_bill' ? $this->escalationInfo($task) : null,
@@ -814,8 +993,49 @@ class TaskController extends Controller
             'timeline' => $workflow['timeline'],
             'engagements_count' => $task->relationLoaded('engagements') ? $task->engagements->count() : 0,
             'engagements' => $task->relationLoaded('engagements') ? $task->engagements->map(fn ($e) => $this->presentEngagement($e))->values() : null,
+            'available_formal_actions' => $task->getAttribute('available_formal_actions') ?? [],
             'created_at' => $task->created_at?->toISOString(),
         ];
+    }
+
+    private function availableFormalActions(Task $task, User $user): array
+    {
+        if (! $user->canPermission('enforcement.record_visit')
+            || ($task->assigned_to != $user->id && ! $user->isSystemAdministrator())
+            || $task->reference_type !== 'property_bill'
+            || ! in_array($task->task_type, [Task::TYPE_BILL_DELIVERY, Task::TYPE_PAYMENT_FOLLOWUP], true)
+            || ! $task->bill) {
+            return [];
+        }
+
+        return EnforcementEscalationRequest::query()
+            ->where('task_id', $task->id)
+            ->where('status', EnforcementEscalationRequest::STATUS_APPROVED)
+            ->whereNotNull('execution_authorized_at')
+            ->whereNotNull('executed_at')
+            ->whereIn('requested_action', ['issue_thirty_day', 'issue_seventy_two_hour'])
+            ->with(['requester:id,full_name', 'decider:id,full_name'])
+            ->orderBy('executed_at')
+            ->get()
+            ->filter(fn (EnforcementEscalationRequest $action) => match ($action->requested_action) {
+                'issue_thirty_day' => $task->bill->thirty_day_notice_date !== null,
+                'issue_seventy_two_hour' => $task->bill->final_notice_date !== null,
+                default => false,
+            })
+            ->map(fn (EnforcementEscalationRequest $action) => [
+                'id' => $action->id,
+                'requested_action' => $action->requested_action,
+                'target_status' => $action->target_status,
+                'label' => $action->requested_action === 'issue_thirty_day'
+                    ? '30-Day Reminder Notice'
+                    : '72-Hour Demand Notice',
+                'requested_by' => $action->requester?->full_name,
+                'decided_by' => $action->decider?->full_name,
+                'initiated_at' => $action->executed_at?->toISOString(),
+                'supporting_information' => $action->supporting_information,
+            ])
+            ->values()
+            ->all();
     }
 
     private function presentEngagement($engagement): array
@@ -823,12 +1043,32 @@ class TaskController extends Controller
         return [
             'id' => $engagement->id,
             'engagement_type' => $engagement->engagement_type,
+            'formal_action_request_id' => $engagement->formal_action_request_id
+                ?? data_get($engagement->meta, 'formal_action_request_id'),
             'outcome' => $engagement->outcome,
             'notes' => $engagement->notes,
             'officer' => $engagement->relationLoaded('officer') ? ($engagement->officer?->full_name ?? $engagement->officer_id) : $engagement->officer_id,
             'officer_id' => $engagement->officer_id,
             'occurred_at' => $engagement->occurred_at?->toISOString(),
             'meta' => $engagement->meta,
+            'visit' => $engagement->relationLoaded('visit') && $engagement->visit ? [
+                'id' => $engagement->visit->id,
+                'visit_reference' => $engagement->visit->visit_reference,
+                'visit_date' => $engagement->visit->visit_date?->toDateString(),
+                'visit_status' => $engagement->visit->visit_status,
+                'delivery_status' => $engagement->visit->delivery_status,
+                'recipient_name' => $engagement->visit->recipient_name,
+                'recipient_contact' => $engagement->visit->recipient_contact,
+                'gps_coordinate' => $engagement->visit->gps_coordinate,
+                'next_action' => $engagement->visit->next_action,
+                'next_followup_date' => $engagement->visit->next_followup_date?->toDateString(),
+                'evidence_photos' => ($engagement->visit->relationLoaded('photos') ? $engagement->visit->photos : collect())->map(fn (EvidencePhoto $photo) => [
+                    'id' => $photo->id,
+                    'photo_reference' => $photo->photo_reference,
+                    'caption' => $photo->remarks,
+                    'download_url' => '/api/v1/evidence/photos/'.$photo->id.'/download',
+                ])->values(),
+            ] : null,
         ];
     }
 }

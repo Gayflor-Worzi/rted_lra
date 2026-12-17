@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\StaffTarget;
 use App\Models\User;
+use App\Services\EnforcementTaskScopeService;
 use App\Services\TaskService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
@@ -23,7 +24,9 @@ class TargetsController extends Controller
         $user = $request->user();
         abort_unless($user->canPermission('targets.view'), 403, 'Missing permission: targets.view');
 
-        $query = StaffTarget::query()->with(['user:id,full_name,role_id', 'creator:id,full_name', 'approver:id,full_name']);
+        $query = StaffTarget::query()
+            ->where('target_scope', 'staff')
+            ->with(['user:id,full_name,role_id', 'creator:id,full_name', 'approver:id,full_name']);
 
         if ($userId = $request->query('user_id')) {
             $query->where('user_id', $userId);
@@ -55,10 +58,14 @@ class TargetsController extends Controller
         abort_unless($user->canPermission('targets.create'), 403, 'Missing permission: targets.create');
 
         $data = $request->validate($this->rules());
+        $targetUser = User::findOrFail($data['user_id']);
+        $this->assertUserInScope($user, $targetUser);
+        $this->assertSectionMatchesUser($data['section'] ?? null, $targetUser);
 
         $target = StaffTarget::create([
+            'target_scope' => 'staff',
             'user_id' => $data['user_id'],
-            'section' => $data['section'] ?? null,
+            'section' => $data['section'] ?? $targetUser->section?->name,
             'metric' => $data['metric'],
             'target_value' => $data['target_value'],
             'achieved_value' => 0,
@@ -82,13 +89,18 @@ class TargetsController extends Controller
     public function update(Request $request, StaffTarget $target)
     {
         $user = $request->user();
+        abort_unless($target->target_scope === 'staff', 404);
         abort_unless($user->canPermission('targets.edit'), 403, 'Missing permission: targets.edit');
+        $this->assertTargetInScope($target, $user);
         abort_if(in_array($target->status, ['Approved', 'Archived'], true), 422, 'Approved targets cannot be edited directly; create a revision.');
 
         $data = $request->validate($this->rules());
+        abort_unless((int) $data['user_id'] === (int) $target->user_id, 422, 'A target remains attributed to its original staff member; create a separate target for another person.');
+        $targetUser = User::findOrFail($target->user_id);
+        $this->assertUserInScope($user, $targetUser);
+        $this->assertSectionMatchesUser($data['section'] ?? null, $targetUser);
 
         $target->update([
-            'user_id' => $data['user_id'],
             'section' => $data['section'] ?? $target->section,
             'metric' => $data['metric'],
             'target_value' => $data['target_value'],
@@ -105,7 +117,9 @@ class TargetsController extends Controller
     public function approve(Request $request, StaffTarget $target)
     {
         $user = $request->user();
+        abort_unless($target->target_scope === 'staff', 404);
         abort_unless($user->canPermission('targets.approve'), 403, 'Missing permission: targets.approve');
+        $this->assertTargetInScope($target, $user);
 
         $target->approve($user);
 
@@ -123,13 +137,24 @@ class TargetsController extends Controller
         $user = $request->user();
         abort_unless($user->canPermission('targets.refresh'), 403, 'Missing permission: targets.refresh');
 
+        if ($target) {
+            abort_unless($target->target_scope === 'staff', 404);
+            $this->assertTargetInScope($target, $user);
+        }
+        if ($targetUserId = $request->query('user_id')) {
+            $this->assertUserInScope($user, User::findOrFail($targetUserId));
+        }
+
         $targets = $target
             ? collect([$target])
-            : StaffTarget::where('status', 'Approved')
+            : StaffTarget::where('target_scope', 'staff')
+                ->where('status', 'Approved')
                 ->when($request->query('user_id'), fn ($q, $id) => $q->where('user_id', $id))
                 ->when($request->query('period'), fn ($q, $p) => $q->where('period', $p))
-                ->limit(500)
-                ->get();
+                ->where(function (Builder $query) use ($user) {
+                    $this->applyVisibility($query, $user);
+                })
+                ->limit(500)->get();
 
         $run = $targets->map(fn (StaffTarget $t) => $t->update([
             'achieved_value' => $this->computeAchieved($t),
@@ -156,12 +181,42 @@ class TargetsController extends Controller
             return;
         }
         if ($scope === 'team') {
-            $query->whereHas('user', fn ($u) => $u->where('supervisor_id', $user->id)->orWhere('id', $user->id));
+            $memberIds = app(EnforcementTaskScopeService::class)->memberIdsFor($user);
+            $query->whereIn('user_id', $memberIds);
 
             return;
         }
         // own
         $query->where('user_id', $user->id);
+    }
+
+    private function assertTargetInScope(StaffTarget $target, User $actor): void
+    {
+        abort_unless($target->target_scope === 'staff', 404);
+        $query = StaffTarget::query()->whereKey($target->getKey());
+        $this->applyVisibility($query, $actor);
+        abort_unless($query->exists(), 403, 'Target is outside your data scope.');
+    }
+
+    private function assertUserInScope(User $actor, User $target): void
+    {
+        if ($actor->role?->name === 'Enforcement Supervisor'
+            || app(EnforcementTaskScopeService::class)->isTeamLead($actor)) {
+            abort_unless(in_array((int) $target->id, app(EnforcementTaskScopeService::class)->memberIdsFor($actor), true), 403, 'Staff member is outside your data scope.');
+
+            return;
+        }
+
+        $query = User::query()->whereKey($target->getKey());
+        $actor->applyScope($query, 'id');
+        abort_unless($query->exists(), 403, 'Staff member is outside your data scope.');
+    }
+
+    private function assertSectionMatchesUser(?string $section, User $target): void
+    {
+        if ($section !== null) {
+            abort_unless($section === $target->section?->name, 422, 'Target section must match the staff member assigned section.');
+        }
     }
 
     private function rules(): array

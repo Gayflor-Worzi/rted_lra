@@ -2,12 +2,12 @@
 
 namespace Tests\Feature;
 
-use App\Models\PropertyBill;
 use App\Models\EnforcementDistrict;
-use App\Models\EnforcementTeam;
-use App\Models\EnforcementTeamMembership;
 use App\Models\EnforcementTaxRegion;
 use App\Models\EnforcementTaxRegionSupervisorHistory;
+use App\Models\EnforcementTeam;
+use App\Models\EnforcementTeamMembership;
+use App\Models\PropertyBill;
 use App\Models\Task;
 use App\Models\User;
 use App\Services\SectionWorkspaceService;
@@ -17,13 +17,11 @@ use Tests\Feature\Concerns\LocalDemoUsers;
 use Tests\TestCase;
 
 /**
- * UAT receipt: Enforcement Supervisors assign only unassigned bill-delivery
- * work in their team; Enforcement Managers and register viewers are read-only.
+ * UAT receipt: Enforcement Supervisors assign queued and reassign open
+ * bill-delivery work only within their team; managers and register viewers are read-only.
  *
- * enforcement.view_assignments (held by the Account Manager, M&E, Enforcement
- * supervisors/managers) grants browsing the enforcement task register. The
- * supervisor may assign from the shared unassigned queue only to their own
- * approved team; Enforcement Managers may view but not assign or reassign.
+ * The Enforcement Supervisor may assign from the unassigned queue only to
+ * their own approved team. Read access is scoped independently from assignment.
  */
 class EnforcementWorkspaceAccessTest extends TestCase
 {
@@ -126,26 +124,176 @@ class EnforcementWorkspaceAccessTest extends TestCase
         return $bill;
     }
 
-    public function test_account_manager_browses_the_enforcement_register_read_only(): void
+    public function test_account_manager_cannot_browse_the_enforcement_register(): void
     {
-        $direct = $this->logBill('3001', $this->enforcementOfficer());
-        $walkIn = $this->logBill('3002');
-
         Sanctum::actingAs($this->accountManager());
 
         $this->getJson('/api/v1/tasks?workspace=enforcement&view=all&per_page=25')
-            ->assertOk()
-            ->assertJsonCount(2, 'data.data')
-            ->assertJsonPath('data.total', 2);
+            ->assertForbidden();
+    }
 
-        $ids = collect($this->getJson('/api/v1/tasks?workspace=enforcement&view=all&per_page=25')
-            ->json('data.data'))->pluck('id')->all();
-        $this->assertContains($direct->tasks()->value('id'), $ids, 'assigned case is visible');
-        $this->assertContains($walkIn->tasks()->value('id'), $ids, 'walk-in queue case is visible');
+    public function test_regional_supervisor_and_team_lead_officer_lookup_is_limited_to_current_assignments(): void
+    {
+        $supervisor = $this->enforcementSupervisor();
+        $manager = $this->enforcementManager();
+        $lead = $this->enforcementOfficer();
+        $leadMembership = EnforcementTeamMembership::where('officer_id', $lead->id)
+            ->whereNull('ended_at')
+            ->firstOrFail();
+        $teamMember = $this->localRoleUser('lookup.same.team@test.lra', 'Enforcement Officer', 'ENF');
+        EnforcementTeamMembership::create([
+            'team_id' => $leadMembership->team_id,
+            'officer_id' => $teamMember->id,
+            'supervisor_id' => $supervisor->id,
+            'primary_district_id' => $leadMembership->primary_district_id,
+            'assigned_by' => $manager->id,
+            'started_at' => now(),
+        ]);
 
-        $this->getJson('/api/v1/tasks?workspace=enforcement&view=unassigned&per_page=25')
+        $outsideSupervisor = $this->localRoleUser('lookup.outside.supervisor@test.lra', 'Enforcement Supervisor', 'ENF');
+        $outsideOfficer = $this->localRoleUser('lookup.outside.officer@test.lra', 'Enforcement Officer', 'ENF');
+        $outsideRegion = EnforcementTaxRegion::create([
+            'name' => 'Lookup Outside Region',
+            'code' => 'LOOKUP-OUTSIDE',
+            'classification' => 'Rural',
+            'supervisor_id' => $outsideSupervisor->id,
+            'created_by' => $manager->id,
+        ]);
+        $outsideDistrict = EnforcementDistrict::create([
+            'name' => 'Lookup Outside District',
+            'region_id' => $outsideRegion->id,
+        ]);
+        $outsideTeam = EnforcementTeam::create([
+            'name' => 'Lookup Outside Team',
+            'manager_id' => $manager->id,
+            'supervisor_id' => $outsideSupervisor->id,
+        ]);
+        $outsideTeam->districts()->attach($outsideDistrict->id);
+        EnforcementTeamMembership::create([
+            'team_id' => $outsideTeam->id,
+            'officer_id' => $outsideOfficer->id,
+            'supervisor_id' => $outsideSupervisor->id,
+            'primary_district_id' => $outsideDistrict->id,
+            'assigned_by' => $manager->id,
+            'started_at' => now(),
+        ]);
+
+        Sanctum::actingAs($supervisor);
+        $supervisorIds = collect($this->getJson('/api/v1/lookup/enforcement-officers?role=all&section=all')
+            ->assertOk()->json('data'))->pluck('id');
+        $this->assertContains($lead->id, $supervisorIds);
+        $this->assertContains($teamMember->id, $supervisorIds);
+        $this->assertNotContains($outsideOfficer->id, $supervisorIds);
+
+        Sanctum::actingAs($lead);
+        $leadIds = collect($this->getJson('/api/v1/lookup/enforcement-officers?per_page=9999')
+            ->assertOk()->json('data'))->pluck('id');
+        $this->assertContains($lead->id, $leadIds);
+        $this->assertContains($teamMember->id, $leadIds);
+        $this->assertNotContains($outsideOfficer->id, $leadIds);
+
+        Sanctum::actingAs($teamMember);
+        $memberIds = collect($this->getJson('/api/v1/lookup/enforcement-officers?section=all&role=all')
+            ->assertOk()->json('data'))->pluck('id');
+        $this->assertSame([$teamMember->id], $memberIds->all());
+        $this->assertNotContains($outsideOfficer->id, $memberIds);
+    }
+
+    public function test_assignable_lookup_requires_authority_and_uses_current_enforcement_scope(): void
+    {
+        $supervisor = $this->enforcementSupervisor();
+        $lead = $this->enforcementOfficer();
+        $member = $this->localRoleUser('assignable.team.member@test.lra', 'Enforcement Officer', 'ENF');
+        $outsideSupervisor = $this->localRoleUser('assignable.outside.supervisor@test.lra', 'Enforcement Supervisor', 'ENF');
+        $outsideOfficer = $this->localRoleUser('assignable.outside.officer@test.lra', 'Enforcement Officer', 'ENF');
+        $leadMembership = EnforcementTeamMembership::query()
+            ->where('officer_id', $lead->id)
+            ->whereNull('ended_at')
+            ->firstOrFail();
+
+        EnforcementTeamMembership::create([
+            'team_id' => $leadMembership->team_id,
+            'officer_id' => $member->id,
+            'supervisor_id' => $supervisor->id,
+            'primary_district_id' => $leadMembership->primary_district_id,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+        $outsideRegion = EnforcementTaxRegion::create([
+            'name' => 'Assignable Outside Region',
+            'code' => 'ASSIGNABLE-OUTSIDE',
+            'classification' => 'Rural',
+            'supervisor_id' => $outsideSupervisor->id,
+            'created_by' => $this->enforcementManager()->id,
+        ]);
+        $outsideDistrict = EnforcementDistrict::create([
+            'name' => 'Assignable Outside District',
+            'region_id' => $outsideRegion->id,
+        ]);
+        $outsideTeam = EnforcementTeam::create([
+            'name' => 'Assignable Outside Team',
+            'manager_id' => $this->enforcementManager()->id,
+            'supervisor_id' => $outsideSupervisor->id,
+        ]);
+        $outsideTeam->districts()->attach($outsideDistrict->id);
+        EnforcementTeamMembership::create([
+            'team_id' => $outsideTeam->id,
+            'officer_id' => $outsideOfficer->id,
+            'supervisor_id' => $outsideSupervisor->id,
+            'primary_district_id' => $outsideDistrict->id,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+
+        Sanctum::actingAs($member);
+        $this->getJson('/api/v1/lookup/assignable?task_type=Enforcement%20Visit')
+            ->assertForbidden();
+
+        Sanctum::actingAs($supervisor);
+        $supervisorIds = collect($this->getJson('/api/v1/lookup/assignable?task_type=Enforcement%20Visit')
+            ->assertOk()->json('data'))->pluck('id');
+        $this->assertContains($member->id, $supervisorIds);
+        $this->assertNotContains($outsideOfficer->id, $supervisorIds);
+
+        Sanctum::actingAs($this->accountManager());
+        $managerIds = collect($this->getJson('/api/v1/lookup/assignable?task_type=Enforcement%20Visit')
+            ->assertOk()->json('data'))->pluck('id');
+        $this->assertContains($outsideOfficer->id, $managerIds);
+    }
+
+    public function test_read_only_staff_view_does_not_expose_contact_or_authentication_metadata(): void
+    {
+        Sanctum::actingAs($this->user('ac@test.lra'));
+        $row = $this->getJson('/api/v1/users?per_page=1')
             ->assertOk()
-            ->assertJsonPath('data.total', 1);
+            ->json('data.data.0');
+
+        $this->assertArrayNotHasKey('email', $row);
+        $this->assertArrayNotHasKey('phone', $row);
+        $this->assertArrayNotHasKey('must_reset_password', $row);
+        $this->assertArrayNotHasKey('last_login_at', $row);
+
+        Sanctum::actingAs($this->accountManager());
+        $adminRow = $this->getJson('/api/v1/users?per_page=1')
+            ->assertOk()
+            ->json('data.data.0');
+        $this->assertArrayHasKey('email', $adminRow);
+        $this->assertArrayHasKey('phone', $adminRow);
+    }
+
+    public function test_authorized_assignment_administrators_keep_the_enforcement_officer_lookup(): void
+    {
+        foreach ([
+            $this->accountManager(),
+            $this->accountOfficer(),
+            $this->user('ac@test.lra'),
+            $this->enforcementManager(),
+        ] as $administrator) {
+            Sanctum::actingAs($administrator);
+            $rows = $this->getJson('/api/v1/lookup/enforcement-officers')->assertOk()->json('data');
+            $this->assertNotEmpty($rows, $administrator->role?->name);
+            $this->assertContains('Enforcement Officer', array_column($rows, 'role'));
+        }
     }
 
     public function test_enforcement_unassigned_view_lists_only_bills_actually_awaiting_assignment(): void
@@ -186,38 +334,216 @@ class EnforcementWorkspaceAccessTest extends TestCase
         $this->assertNull($unassignedTask->fresh()->assigned_to, 'account manager must never move an unassigned case');
     }
 
-    public function test_account_officer_cannot_assign_an_officer_when_logging_a_bill(): void
+    public function test_account_officer_can_lodge_a_bill_with_an_eligible_initial_assignee_but_cannot_reassign_it(): void
     {
+        $officer = $this->enforcementOfficer();
         Sanctum::actingAs($this->accountOfficer());
-        $this->postJson('/api/v1/property-bills', [
+        $lookup = collect($this->getJson('/api/v1/lookup/enforcement-officers?bill_lodging=1')
+            ->assertOk()
+            ->json('data'));
+        $this->assertSame([$officer->id], $lookup->pluck('id')->all());
+        $this->assertSame(['id', 'full_name', 'staff_id'], array_keys($lookup->first()));
+
+        $response = $this->postJson('/api/v1/property-bills', [
             'document_number' => '3014',
             'property_id' => 'P-ENF-3014',
-            'taxpayer_name' => 'Unauthorized direct assignment',
+            'taxpayer_name' => 'Initial direct assignment',
             'tin' => 'TIN-3014',
             'property_address' => 'Address 3014',
             'tax_amount' => 100,
             'tax_period' => '2025',
-            'assigned_enforcement_officer_id' => $this->enforcementOfficer()->id,
-        ])->assertForbidden();
+            'assigned_enforcement_officer_id' => $officer->id,
+        ])->assertCreated();
 
-        $this->assertDatabaseMissing('property_bills', ['document_number' => '3014']);
+        $bill = PropertyBill::where('document_number', '3014')->firstOrFail();
+        $task = $bill->tasks()->firstOrFail();
+        $this->assertSame($officer->id, $bill->assigned_enforcement_officer_id);
+        $this->assertSame($officer->id, $task->assigned_to);
+        $this->assertSame($this->accountOfficer()->id, $task->assigned_by);
+        $this->assertDatabaseHas('task_engagements', [
+            'task_id' => $task->id,
+            'engagement_type' => 'assignment',
+            'outcome' => 'assigned',
+            'officer_id' => $this->accountOfficer()->id,
+        ]);
+
+        $replacement = $this->localRoleUser('enf.replacement@test.lra', 'Enforcement Officer', 'ENF');
+        $membership = EnforcementTeamMembership::where('officer_id', $officer->id)
+            ->whereNull('ended_at')
+            ->firstOrFail();
+        EnforcementTeamMembership::create([
+            'team_id' => $membership->team_id,
+            'officer_id' => $replacement->id,
+            'supervisor_id' => $this->enforcementSupervisor()->id,
+            'primary_district_id' => $membership->primary_district_id,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+
+        $this->putJson("/api/v1/property-bills/{$bill->id}", [
+            'assigned_enforcement_officer_id' => $replacement->id,
+        ])->assertForbidden();
+        $this->postJson("/api/v1/property-bills/{$bill->id}/assign", ['officer_id' => $replacement->id])
+            ->assertForbidden();
+        $this->postJson("/api/v1/tasks/{$task->id}/assign", ['assigned_to' => $replacement->id])
+            ->assertForbidden();
+        $this->postJson("/api/v1/me/tasks/{$task->id}/reassign", ['officer_id' => $replacement->id])
+            ->assertForbidden();
+        $this->assertSame($officer->id, $bill->fresh()->assigned_enforcement_officer_id);
+
+        Sanctum::actingAs($this->enforcementSupervisor());
+        $this->postJson("/api/v1/property-bills/{$bill->id}/assign", ['officer_id' => $replacement->id])
+            ->assertOk();
+        $this->assertSame($replacement->id, $bill->fresh()->assigned_enforcement_officer_id);
+        $this->assertSame('reassign', $task->fresh()->history()->latest('id')->value('action'));
     }
 
-    public function test_assistant_commissioner_stays_out_of_the_enforcement_register(): void
+    public function test_enforcement_manager_cannot_initially_assign_or_reassign_a_bill(): void
     {
+        $officer = $this->enforcementOfficer();
+        $queuedBill = $this->logBill('3023');
+        $assignedBill = $this->logBill('3024', $officer);
+        $queuedTask = $queuedBill->tasks()->firstOrFail();
+        $assignedTask = $assignedBill->tasks()->firstOrFail();
+
+        $replacement = $this->localRoleUser('enf.manager.replacement@test.lra', 'Enforcement Officer', 'ENF');
+        $membership = EnforcementTeamMembership::where('officer_id', $officer->id)
+            ->whereNull('ended_at')
+            ->firstOrFail();
+        EnforcementTeamMembership::create([
+            'team_id' => $membership->team_id,
+            'officer_id' => $replacement->id,
+            'supervisor_id' => $this->enforcementSupervisor()->id,
+            'primary_district_id' => $membership->primary_district_id,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+
+        Sanctum::actingAs($this->enforcementManager());
+        $this->postJson('/api/v1/property-bills', [
+            'document_number' => '3025',
+            'property_id' => 'P-ENF-3025',
+            'taxpayer_name' => 'Manager initial assignment attempt',
+            'tin' => 'TIN-3025',
+            'property_address' => 'Address 3025',
+            'tax_amount' => 100,
+            'tax_period' => '2025',
+            'assigned_enforcement_officer_id' => $officer->id,
+        ])->assertForbidden();
+        $this->assertDatabaseMissing('property_bills', ['document_number' => '3025']);
+
+        $this->putJson("/api/v1/property-bills/{$assignedBill->id}", [
+            'assigned_enforcement_officer_id' => $replacement->id,
+        ])->assertForbidden();
+        $this->postJson("/api/v1/property-bills/{$queuedBill->id}/assign", ['officer_id' => $replacement->id])
+            ->assertForbidden();
+        $this->postJson("/api/v1/tasks/{$queuedTask->id}/assign", ['assigned_to' => $replacement->id])
+            ->assertForbidden();
+        $this->postJson("/api/v1/me/tasks/{$queuedTask->id}/assign-walkin", ['officer_id' => $replacement->id])
+            ->assertForbidden();
+        $this->postJson("/api/v1/me/tasks/{$assignedTask->id}/reassign", ['officer_id' => $replacement->id])
+            ->assertForbidden();
+
+        $this->assertNull($queuedTask->fresh()->assigned_to);
+        $this->assertSame($officer->id, $assignedTask->fresh()->assigned_to);
+        $this->assertSame($officer->id, $assignedBill->fresh()->assigned_enforcement_officer_id);
+    }
+
+    public function test_system_administrator_can_make_initial_and_subsequent_bill_assignments(): void
+    {
+        $officer = $this->enforcementOfficer();
+        $replacement = $this->localRoleUser('enf.admin.replacement@test.lra', 'Enforcement Officer', 'ENF');
+        $membership = EnforcementTeamMembership::where('officer_id', $officer->id)
+            ->whereNull('ended_at')
+            ->firstOrFail();
+        EnforcementTeamMembership::create([
+            'team_id' => $membership->team_id,
+            'officer_id' => $replacement->id,
+            'supervisor_id' => $this->enforcementSupervisor()->id,
+            'primary_district_id' => $membership->primary_district_id,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+        $administrator = $this->localRoleUser('assignment.admin@test.lra', 'System Administrator', 'SYS');
+
+        Sanctum::actingAs($administrator);
+        $this->postJson('/api/v1/property-bills', [
+            'document_number' => '3026',
+            'property_id' => 'P-ENF-3026',
+            'taxpayer_name' => 'Administrator initial assignment',
+            'tin' => 'TIN-3026',
+            'property_address' => 'Address 3026',
+            'tax_amount' => 100,
+            'tax_period' => '2025',
+            'assigned_enforcement_officer_id' => $officer->id,
+        ])->assertCreated();
+
+        $bill = PropertyBill::where('document_number', '3026')->firstOrFail();
+        $this->postJson("/api/v1/property-bills/{$bill->id}/assign", ['officer_id' => $replacement->id])
+            ->assertOk();
+        $this->assertSame($replacement->id, $bill->fresh()->assigned_enforcement_officer_id);
+    }
+
+    public function test_supervisor_cannot_reassign_an_existing_bill_outside_their_organizational_scope(): void
+    {
+        $bill = $this->logBill('3022', $this->enforcementOfficer());
+        $outsideSupervisor = $this->localRoleUser('reassign.outside.supervisor@test.lra', 'Enforcement Supervisor', 'ENF');
+        $outsideOfficer = $this->localRoleUser('reassign.outside.officer@test.lra', 'Enforcement Officer', 'ENF');
+        $region = EnforcementTaxRegion::create([
+            'name' => 'Reassignment Outside Region',
+            'code' => 'REASSIGN-OUTSIDE',
+            'classification' => 'Rural',
+            'supervisor_id' => $outsideSupervisor->id,
+            'created_by' => $this->enforcementManager()->id,
+        ]);
+        $district = EnforcementDistrict::create([
+            'name' => 'Reassignment Outside District',
+            'region_id' => $region->id,
+        ]);
+        $team = EnforcementTeam::create([
+            'name' => 'Reassignment Outside Team',
+            'manager_id' => $this->enforcementManager()->id,
+            'supervisor_id' => $outsideSupervisor->id,
+        ]);
+        $team->districts()->attach($district->id);
+        EnforcementTeamMembership::create([
+            'team_id' => $team->id,
+            'officer_id' => $outsideOfficer->id,
+            'supervisor_id' => $outsideSupervisor->id,
+            'primary_district_id' => $district->id,
+            'is_team_lead' => true,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+
+        Sanctum::actingAs($this->enforcementSupervisor());
+        $this->postJson("/api/v1/property-bills/{$bill->id}/assign", ['officer_id' => $outsideOfficer->id])
+            ->assertForbidden();
+
+        $this->assertSame($this->enforcementOfficer()->id, $bill->fresh()->assigned_enforcement_officer_id);
+    }
+
+    public function test_assistant_commissioner_can_view_the_enforcement_register_read_only(): void
+    {
+        $bill = $this->logBill('3015', $this->enforcementOfficer());
         $ac = $this->user('ac@test.lra');
 
         $this->assertTrue($ac->canPermission('enforcement.view_assignments'), 'AC shares the register permission');
-        $this->assertFalse(SectionWorkspaceService::isWorkspaceViewer($ac, 'enforcement'));
+        $this->assertTrue(SectionWorkspaceService::isWorkspaceViewer($ac, 'enforcement'));
 
         Sanctum::actingAs($ac);
         $this->getJson('/api/v1/tasks?workspace=enforcement&view=all')
-            ->assertStatus(403);
+            ->assertOk()
+            ->assertJsonFragment(['id' => $bill->tasks()->value('id')]);
     }
 
-    public function test_supervisor_assigns_only_unassigned_bills_and_manager_is_read_only(): void
+    public function test_supervisor_assigns_unassigned_bills_and_manager_is_read_only(): void
     {
         $walkIn = $this->logBill('3006');
+        $walkIn->update([
+            'primary_tax_district_id' => EnforcementTeamMembership::where('officer_id', $this->enforcementOfficer()->id)
+                ->whereNull('ended_at')->value('primary_district_id'),
+        ]);
         $task = $walkIn->tasks()->firstOrFail();
         $payload = ['officer_id' => $this->enforcementOfficer()->id];
 
@@ -248,9 +574,9 @@ class EnforcementWorkspaceAccessTest extends TestCase
 
         $assignedBill = $this->logBill('3015', $this->enforcementOfficer());
         Sanctum::actingAs($this->enforcementSupervisor());
-        $this->postJson("/api/v1/property-bills/{$assignedBill->id}/assign", $payload)->assertStatus(422);
+        $this->postJson("/api/v1/property-bills/{$assignedBill->id}/assign", $payload)->assertOk();
         $this->postJson("/api/v1/me/tasks/{$assignedBill->tasks()->firstOrFail()->id}/reassign", $payload)
-            ->assertStatus(422);
+            ->assertOk();
 
         $walkInThree = $this->logBill('3008');
         $taskThree = $walkInThree->tasks()->firstOrFail();
@@ -324,6 +650,90 @@ class EnforcementWorkspaceAccessTest extends TestCase
         $this->assertTrue($rows->contains('id', $bill->tasks()->value('id')));
         $this->assertFalse($rows->contains('id', $otherTask->id));
         $this->assertFalse($rows->contains('id', $outsideWorkspaceTask->id));
+    }
+
+    public function test_supervisor_all_view_and_detail_are_limited_to_assigned_regions(): void
+    {
+        $localBill = $this->logBill('3025', $this->enforcementOfficer());
+        $outsideSupervisor = $this->localRoleUser('enf.outside.supervisor@test.lra', 'Enforcement Supervisor', 'ENF');
+        $outsideOfficer = $this->localRoleUser('enf.outside.officer@test.lra', 'Enforcement Officer', 'ENF');
+        $region = EnforcementTaxRegion::create([
+            'name' => 'Outside Supervisor Region',
+            'code' => 'OUTSIDE-SUPERVISOR',
+            'classification' => 'Rural',
+            'supervisor_id' => $outsideSupervisor->id,
+            'created_by' => $this->enforcementManager()->id,
+        ]);
+        $district = EnforcementDistrict::create(['name' => 'Outside Supervisor District', 'region_id' => $region->id]);
+        $team = EnforcementTeam::create([
+            'name' => 'Outside Supervisor Team',
+            'manager_id' => $this->enforcementManager()->id,
+            'supervisor_id' => $outsideSupervisor->id,
+        ]);
+        $team->districts()->attach($district->id);
+        EnforcementTeamMembership::create([
+            'team_id' => $team->id,
+            'officer_id' => $outsideOfficer->id,
+            'supervisor_id' => $outsideSupervisor->id,
+            'primary_district_id' => $district->id,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+        $outsideTask = Task::create([
+            'task_type' => Task::TYPE_BILL_DELIVERY,
+            'section' => 'Enforcement',
+            'reference_type' => 'property_bill',
+            'reference_id' => 999,
+            'assigned_to' => $outsideOfficer->id,
+            'status' => 'Assigned',
+        ]);
+
+        Sanctum::actingAs($this->enforcementSupervisor());
+        $rows = collect($this->getJson('/api/v1/tasks?workspace=enforcement&view=all&per_page=200')
+            ->assertOk()->json('data.data'));
+        $this->assertTrue($rows->contains('id', $localBill->tasks()->value('id')));
+        $this->assertFalse($rows->contains('id', $outsideTask->id));
+        $this->getJson("/api/v1/tasks/{$outsideTask->id}")->assertForbidden();
+    }
+
+    public function test_team_lead_task_list_and_detail_are_limited_to_current_team_members(): void
+    {
+        $teamLead = $this->enforcementOfficer();
+        $sameTeamOfficer = $this->localRoleUser('enf.same.team@test.lra', 'Enforcement Officer', 'ENF');
+        $sameTeamMembership = EnforcementTeamMembership::where('officer_id', $teamLead->id)->firstOrFail();
+        EnforcementTeamMembership::create([
+            'team_id' => $sameTeamMembership->team_id,
+            'officer_id' => $sameTeamOfficer->id,
+            'supervisor_id' => $this->enforcementSupervisor()->id,
+            'primary_district_id' => $sameTeamMembership->primary_district_id,
+            'assigned_by' => $this->enforcementManager()->id,
+            'started_at' => now(),
+        ]);
+        $sameTeamTask = Task::create([
+            'task_type' => Task::TYPE_BILL_DELIVERY,
+            'section' => 'Enforcement',
+            'reference_type' => 'property_bill',
+            'reference_id' => 1001,
+            'assigned_to' => $sameTeamOfficer->id,
+            'status' => 'Assigned',
+        ]);
+        $otherOfficer = $this->localRoleUser('enf.other.team@test.lra', 'Enforcement Officer', 'ENF');
+        $otherTask = Task::create([
+            'task_type' => Task::TYPE_BILL_DELIVERY,
+            'section' => 'Enforcement',
+            'reference_type' => 'property_bill',
+            'reference_id' => 1002,
+            'assigned_to' => $otherOfficer->id,
+            'status' => 'Assigned',
+        ]);
+
+        Sanctum::actingAs($teamLead);
+        $this->getJson('/api/v1/auth/me')->assertOk()->assertJsonPath('data.is_team_lead', true);
+        $rows = collect($this->getJson('/api/v1/tasks?workspace=enforcement&view=team&per_page=200')
+            ->assertOk()->json('data.data'));
+        $this->assertTrue($rows->contains('id', $sameTeamTask->id));
+        $this->assertFalse($rows->contains('id', $otherTask->id));
+        $this->getJson("/api/v1/tasks/{$otherTask->id}")->assertForbidden();
     }
 
     public function test_a_delivered_bill_task_cannot_be_reassigned(): void

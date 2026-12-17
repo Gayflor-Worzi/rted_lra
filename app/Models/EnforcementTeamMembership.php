@@ -19,12 +19,17 @@ class EnforcementTeamMembership extends Model
         'ended_by',
         'started_at',
         'ended_at',
+        'effective_at',
+        'assignment_reason',
+        'initiated_by',
+        'approved_by',
     ];
 
     protected $casts = [
         'is_team_lead' => 'boolean',
         'started_at' => 'datetime',
         'ended_at' => 'datetime',
+        'effective_at' => 'datetime',
     ];
 
     public function team(): BelongsTo
@@ -50,5 +55,15 @@ class EnforcementTeamMembership extends Model
     public function recommendation(): BelongsTo
     {
         return $this->belongsTo(EnforcementOrgRecommendation::class, 'recommendation_id');
+    }
+
+    public function initiator(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'initiated_by');
+    }
+
+    public function approver(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'approved_by');
     }
 }

@@ -141,6 +141,7 @@ class PropertyRecordBuilder
             'managerReviewedBy:id,full_name',
             'acReviewedBy:id,full_name',
             'accountReviewedBy:id,full_name',
+            'propertyRef:id,source_reference',
         ])->find($id);
 
         abort_unless($valuation, 404, 'Property record not found.');
@@ -243,17 +244,28 @@ class PropertyRecordBuilder
     {
         $isReassessment = $v->valuation_type === 'reassessment';
 
+        $isResidential = strcasecmp(trim((string) $v->property_classification), 'Residential') === 0;
+        $effectiveRate = $isResidential ? 0.25 : ($v->applicable_tax_rate !== null ? (float) $v->applicable_tax_rate : null);
+        $taxBase = $v->reassessed_value !== null ? (float) $v->reassessed_value : (float) ($v->assessed_value ?? 0);
+        $effectiveAnnualTax = $isResidential && $effectiveRate !== null && $taxBase > 0
+            ? round($taxBase * ($effectiveRate / 100), 2)
+            : (float) $v->annual_tax;
+
         $value = $this->rows(array_filter([
             'Declared value' => $this->money($v->declared_value),
             'Reassessed value' => $this->money($v->reassessed_value),
             'Assessed value' => $this->money($v->assessed_value),
-            'Applicable tax rate' => $v->applicable_tax_rate !== null
-                ? rtrim(rtrim(number_format((float) $v->applicable_tax_rate, 4, '.', ''), '0'), '.').'%'
+            'Applicable tax rate' => $effectiveRate !== null
+                ? rtrim(rtrim(number_format($effectiveRate, 4, '.', ''), '0'), '.').'%'
                 : null,
-            'Annual tax' => $this->money($v->annual_tax),
+            'Annual tax' => $v->annual_tax !== null || ($isResidential && $taxBase > 0)
+                ? $this->money($effectiveAnnualTax)
+                : null,
             'Other amounts' => $this->money($v->other_amounts),
             'Total property value' => $this->money($v->total_property_value),
-            'Total tax payable' => $this->money($v->total_tax_payable),
+            'Total tax payable' => $this->money(
+                $isResidential ? $effectiveAnnualTax + (float) ($v->other_amounts ?? 0) : $v->total_tax_payable
+            ),
         ], fn ($v) => $v !== null && $v !== ''));
 
         // A reassessment is a comparison; without a previous assessment on the
@@ -307,36 +319,93 @@ class PropertyRecordBuilder
             'Remarks' => $v->remarks,
         ], fn ($val) => $val !== null && $val !== ''));
 
-        $sourceDiscovery = null;
-        if ($v->discovery_id) {
-            $sourceDiscovery = PropertyDiscovery::where('id', $v->discovery_id)->value('discovery_reference');
+        $sourceDiscovery = $this->sourceDiscoveryFor($v);
+        if ($sourceDiscovery) {
+            $sourceDiscovery->load([
+                'discoverer:id,full_name',
+                'classifiedBy:id,full_name',
+                'evidence.capturedBy:id,full_name',
+            ]);
         }
+
+        $sourceRef = $v->relationLoaded('propertyRef') ? $v->propertyRef?->source_reference : null;
+        $propertyAddress = $sourceDiscovery
+            ? $this->address($sourceDiscovery)
+            : $this->address($v);
+
+        $assessmentIdentification = $this->rows(array_filter([
+            'Source Reference ID' => $sourceRef,
+            'Discovery ID' => $sourceDiscovery?->discovery_reference,
+            'Valuation Reference' => $v->valuation_reference,
+            'Property ID' => $v->property_id,
+            'Registry Document Number' => $v->document_number,
+            'TIN' => $v->tin,
+            'Classification' => $v->property_classification,
+            'Property Type' => $sourceDiscovery?->property_type,
+            'Occupancy / Use' => $sourceDiscovery?->occupancy_use,
+        ], fn ($val) => $val !== null && $val !== ''));
+
+        $discoveryInformation = $this->rows(array_filter([
+            'Property owner / occupant' => $sourceDiscovery?->owner_name ?? $v->owner_name,
+            'Contact number' => $sourceDiscovery?->owner_contact ?? $v->owner_contact,
+            'Discovery date' => $this->date($sourceDiscovery?->discovery_date),
+            'Discovered by' => $sourceDiscovery?->discoverer?->full_name,
+            'Classified by' => $sourceDiscovery?->classifiedBy?->full_name,
+            'Classification decision' => $sourceDiscovery?->classification_decision,
+            'Source processing date' => $sourceDiscovery?->processed_at?->toDateTimeString(),
+            'Completion date' => $sourceDiscovery?->completed_at?->toDateTimeString(),
+        ], fn ($val) => $val !== null && $val !== ''));
+
+        $locationFacts = $sourceDiscovery
+            ? $this->rows(array_filter([
+                'County' => $sourceDiscovery->county,
+                'District' => $sourceDiscovery->district,
+                'City / Township' => $sourceDiscovery->city_town,
+                'Community' => $sourceDiscovery->community,
+                'Street / Location description' => $sourceDiscovery->street ?: $sourceDiscovery->property_address,
+            ], fn ($val) => $val !== null && $val !== ''))
+            : [];
+
+        $evidence = $sourceDiscovery
+            ? $this->discoveryEvidence($sourceDiscovery)
+            : [];
 
         return $this->document(
             recordType: $isReassessment ? 'reassessment' : 'valuation_assessment',
-            title: $isReassessment ? 'PROPERTY REASSESSMENT RECORD' : 'PROPERTY VALUATION ASSESSMENT RECORD',
+            title: $isReassessment ? 'PROPERTY REASSESSMENT RECORD' : 'PROPERTY VALUATION ASSESSMENT REPORT',
             reference: $v->valuation_reference,
             status: $v->status,
             tin: $v->tin,
             classification: $v->property_classification,
-            propertyType: null,
+            propertyType: $sourceDiscovery?->property_type,
             propertyId: $v->property_id,
             documentNumber: $v->document_number,
             owner: $v->owner_name,
             ownerContact: $v->owner_contact,
-            address: $this->address($v),
+            address: $propertyAddress,
             value: $value,
             facts: $facts,
             photos: $this->valuationPhotos($v),
-            evidence: [],
+            evidence: $evidence,
             gps: $this->valuationGps($v),
             workflow: $this->valuationWorkflow($v),
             recordSections: array_filter([
+                'Assessment identification' => $assessmentIdentification,
+                'Owner and discovery information' => $discoveryInformation,
+                'Property location and address' => $locationFacts,
                 'Source discovery' => $sourceDiscovery
-                    ? [['label' => 'Source discovery', 'value' => $sourceDiscovery]]
+                    ? [['label' => 'Discovery reference', 'value' => $sourceDiscovery->discovery_reference]]
                     : null,
+                'Documentary evidence availability' => $this->rows([
+                    'Declared value' => $this->money($v->declared_value),
+                    'Documentary value' => $sourceDiscovery?->documentary_value !== null
+                        ? $this->money($sourceDiscovery->documentary_value)
+                        : null,
+                    'Evidence status' => $evidence === []
+                        ? 'No ownership or deed document attached to this record.'
+                        : count($evidence).' supporting document(s) attached.',
+                ]),
                 'Description of property' => $this->descriptionRows($v),
-                'Manager and AC review' => $review,
             ]),
             isReassessment: $isReassessment,
             user: $user,
@@ -776,24 +845,44 @@ class PropertyRecordBuilder
     private function valuationGps(Valuation $v): array
     {
         $official = GpsLocation::where('valuation_id', $v->id)->latest('id')->first();
+        $sourceDiscovery = $this->sourceDiscoveryFor($v);
 
-        $latitude = $v->gps_coordinate ? (float) explode(',', (string) $v->gps_coordinate)[0] : null;
-        $longitude = $v->gps_coordinate ? (float) explode(',', (string) $v->gps_coordinate)[1] : null;
-
-        if ($official) {
-            $latitude = (float) $official->latitude;
-            $longitude = (float) $official->longitude;
+        if (! $official && $sourceDiscovery) {
+            $official = GpsLocation::where('discovery_id', $sourceDiscovery->id)->latest('id')->first();
         }
 
-        return $this->gpsPayload(
+        $fieldLatitude = $sourceDiscovery?->gps_coordinate
+            ? (float) explode(',', (string) $sourceDiscovery->gps_coordinate)[0]
+            : ($v->gps_coordinate ? (float) explode(',', (string) $v->gps_coordinate)[0] : null);
+        $fieldLongitude = $sourceDiscovery?->gps_coordinate
+            ? (float) explode(',', (string) $sourceDiscovery->gps_coordinate)[1]
+            : ($v->gps_coordinate ? (float) explode(',', (string) $v->gps_coordinate)[1] : null);
+
+        $latitude = $official ? (float) $official->latitude : $fieldLatitude;
+        $longitude = $official ? (float) $official->longitude : $fieldLongitude;
+
+        $payload = $this->gpsPayload(
             latitude: $latitude,
             longitude: $longitude,
-            accuracy: $official?->accuracy !== null ? (float) $official->accuracy : ($v->gps_accuracy !== null ? (float) $v->gps_accuracy : null),
-            source: $official?->source ?? 'Valuation GPS',
-            capturedAt: $official?->captured_at,
-            capturedBy: $official?->capturedBy?->full_name,
-            certification: $this->certification($official, $v->gps_certified_at),
+            accuracy: $official?->accuracy !== null
+                ? (float) $official->accuracy
+                : ($sourceDiscovery?->gps_accuracy ?? $v->gps_accuracy),
+            source: $official?->source ?? ($sourceDiscovery ? 'Discovery GPS' : 'Valuation GPS'),
+            capturedAt: $official?->captured_at ?? $sourceDiscovery?->gps_captured_at,
+            capturedBy: $official?->capturedBy?->full_name ?? $sourceDiscovery?->discoverer?->full_name,
+            certification: $this->certification($official, $sourceDiscovery?->gps_certified_at ?? $v->gps_certified_at),
         );
+
+        $payload['field_latitude'] = $fieldLatitude;
+        $payload['field_longitude'] = $fieldLongitude;
+        $payload['field_accuracy'] = $sourceDiscovery?->gps_accuracy !== null
+            ? (float) $sourceDiscovery->gps_accuracy
+            : $v->gps_accuracy;
+        $payload['official_latitude'] = $official ? (float) $official->latitude : null;
+        $payload['official_longitude'] = $official ? (float) $official->longitude : null;
+        $payload['certified_by'] = $official?->certifiedBy?->full_name;
+
+        return $payload;
     }
 
     private function certification(?GpsLocation $official, $certifiedAt): string
@@ -873,12 +962,24 @@ class PropertyRecordBuilder
             ],
             'current' => $v->status,
             'history' => $this->rows(array_filter([
-                'Assigned' => $v->created_at?->format('j M Y'),
-                'Submitted to manager' => $v->submitted_at?->format('j M Y'),
-                'Manager reviewed' => $v->manager_reviewed_at?->format('j M Y'),
-                'AC reviewed' => $v->ac_reviewed_at?->format('j M Y'),
-                'Account & Records reviewed' => $v->account_reviewed_at?->format('j M Y'),
-                'Registration completed' => $v->registration_completed_at?->format('j M Y'),
+                'Assigned' => $v->created_at
+                    ? $v->created_at->format('j M Y').' · '.($v->relationLoaded('valuationOfficer') ? ($v->valuationOfficer?->full_name ?? 'Valuation Officer') : 'Valuation Officer')
+                    : null,
+                'Submitted to manager' => $v->submitted_at
+                    ? $v->submitted_at->format('j M Y').' · '.($v->valuationOfficer?->full_name ?? 'Valuation Officer')
+                    : null,
+                'Manager reviewed' => $v->manager_reviewed_at
+                    ? $v->manager_reviewed_at->format('j M Y').' · '.($v->relationLoaded('managerReviewedBy') ? ($v->managerReviewedBy?->full_name ?? 'Manager') : 'Manager')
+                    : null,
+                'AC reviewed' => $v->ac_reviewed_at
+                    ? $v->ac_reviewed_at->format('j M Y').' · '.($v->relationLoaded('acReviewedBy') ? ($v->acReviewedBy?->full_name ?? 'Assistant Commissioner') : 'Assistant Commissioner')
+                    : null,
+                'Account & Records reviewed' => $v->account_reviewed_at
+                    ? $v->account_reviewed_at->format('j M Y').' · '.($v->relationLoaded('accountReviewedBy') ? ($v->accountReviewedBy?->full_name ?? 'Account & Record') : 'Account & Record')
+                    : null,
+                'Registration completed' => $v->registration_completed_at
+                    ? $v->registration_completed_at->format('j M Y').' · '.($v->registration_status ?? 'Registered')
+                    : null,
             ], fn ($val) => $val !== null && $val !== '')),
         ];
     }

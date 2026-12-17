@@ -3,23 +3,15 @@ import { useAuth } from '../auth'
 import api from '../api'
 import { useEffect, useState } from 'react'
 import { BRAND } from '../lib/brand'
+import { canViewStaffRoster, isEnforcementOperator } from '../lib/workspaces'
 
 const NAV_BREAKPOINT = 1024 // lg; below this the sidebar becomes a drawer
 
-// Roles that genuinely operate the field enforcement pipeline. Permission-free
-// roles keep the section; everything else must hold enforcement / re-assignment
-// authority directly. Valuation roles must never see the Enforcement workspace,
-// and the Assistant Commissioner has their own section workspace instead.
-const ENF_ROLES = [
-  'Enforcement Officer', 'Enforcement Supervisor', 'Enforcement Manager', 'M&E Officer',
-  'System Administrator',
-]
-const IS_ENF = (can, user) =>
-  !IS_AC_USER(user) &&
-  (ENF_ROLES.includes(user?.role) ||
-    can('enforcement.bill_delivery', 'enforcement.visit', 'enforcement.payment_followup',
-      'enforcement.record_visit', 'enforcement.issue_warning', 'enforcement.escalate') ||
-    can('me.reassign', 'me.revise'))
+// Roles that genuinely operate the field enforcement pipeline. The operational
+// Enforcement workspace is limited to EFM, EFS, EO and SYS; the Assistant
+// Commissioner keeps a separate read-only oversight surface. M&E keeps its own
+// monitoring desk rather than the operational Enforcement navigation.
+const IS_ENF = (can, user) => isEnforcementOperator(user)
 
 // Account & Records staff operate the Account workspace — the Enforcement group
 // must never render for them (enforcement isolation on the web nav). The Account
@@ -42,6 +34,14 @@ const IS_AC_USER = (user) => user?.role === 'Assistant Commissioner'
  */
 const GROUPS = (can, user) => [
   {
+    key: 'performance',
+    label: 'Performance',
+    items: [
+      { to: '/performance?tab=staff', label: 'Staff Performance', icon: '📈', show: can('performance.view') || can('targets.view') },
+      { to: '/performance?tab=revenue', label: 'Revenue Performance', icon: '💰', show: can('performance.view') },
+    ],
+  },
+  {
     key: 'reports',
     label: 'Reports',
     items: [
@@ -53,6 +53,8 @@ const GROUPS = (can, user) => [
     label: 'Account & Records',
     items: [
       { to: '/account/my-tasks', label: 'My Tasks', icon: '📋', show: IS_ACCT_USER(user) && can('tasks.view_own') },
+      { to: '/staff/roster', label: 'Team Leads & Officers', icon: '👥', show: user?.role === 'Account Manager' && can('staff.view') },
+      { to: '/discoveries', label: 'Property Discoveries', icon: '📡', show: IS_ACCT_USER(user) && can('discovery.view', 'discovery.create', 'discovery.aarm_review', 'discovery.property_registration') },
       { to: '/bills', label: 'Bill Register', icon: '🧾', show: can('bills.create', 'bills.edit', 'bills.assign', 'bills.reassign') },
       { to: '/amendments', label: 'Bill Amendment', icon: '✏️', show: can('bills.amend_document', 'bills.amend_penalty_interest') },
       { to: '/drill/flags', label: 'Data Quality', icon: '🔎', show: can('dashboard.view_division', 'dashboard.view_section', 'dashboard.view_own') },
@@ -73,6 +75,7 @@ const GROUPS = (can, user) => [
       { to: '/enforcement?tab=followups', label: 'Follow-ups', icon: '📞', show: IS_ENF(can, user) && can('enforcement.record_visit', 'enforcement.view_assignments', 'enforcement.bill_delivery') },
       { to: '/enforcement?tab=records', label: 'Records', icon: '🗂️', show: IS_ENF(can, user) && can('tasks.view_own', 'tasks.view_section', 'tasks.view_division') },
       { to: '/enforcement?tab=organization', label: 'Team Management', icon: '👥', show: IS_ENF(can, user) && can('enforcement.org.manage', 'enforcement.org.recommend') },
+      { to: '/staff/roster', label: 'Team Leads & Officers', icon: '👥', show: IS_ENF(can, user) && canViewStaffRoster(user) },
     ],
   },
   {
@@ -80,6 +83,8 @@ const GROUPS = (can, user) => [
     label: 'Valuation',
     items: [
       { to: '/valuation/tasks', label: 'My Tasks', icon: '📋', show: IS_VAL_USER(user) && can('tasks.view_own') },
+      { to: '/staff/roster', label: 'Team Leads & Officers', icon: '👥', show: user?.role === 'Valuation Manager' && can('staff.view') },
+      { to: '/discoveries', label: 'Property Discoveries', icon: '📡', show: IS_VAL_USER(user) && can('discovery.view', 'discovery.review', 'discovery.classify', 'discovery.route_to_valuation') },
       { to: '/valuations', label: 'Valuations', icon: '🏷️', show: can('valuation.create', 'valuation.review', 'valuation.approve', 'valuation.submit', 'valuation.view_history') },
       { to: '/drill/valuations', label: 'Valuation Records', icon: '🗂️', show: can('valuation.view_history', 'valuation.review', 'valuation.approve') },
     ],
@@ -105,7 +110,6 @@ const GROUPS = (can, user) => [
     items: [
       { to: '/users', label: 'Staff', icon: '👥', show: can('staff.create', 'staff.edit', 'staff.activate', 'staff.assign_role') },
       { to: '/roles', label: 'Roles & Permissions', icon: '🔐', show: can('rbac.assign_permissions', 'rbac.create_role', 'rbac.edit_role') },
-      { to: '/targets', label: 'Staff Targets', icon: '🎯', show: can('targets.view') },
       { to: '/audit', label: 'Audit Logs', icon: '🗂️', show: can('audit.view') },
     ],
   },
@@ -115,6 +119,7 @@ const GROUPS = (can, user) => [
     items: [
       { to: '/ac/tasks', label: 'My Tasks', icon: '📋', show: IS_AC_USER(user) && can('tasks.view_own') },
       { to: '/enforcement?tab=organization', label: 'Enforcement Team Management', icon: '👥', show: IS_AC_USER(user) && can('enforcement.org.review') },
+      { to: '/staff/roster', label: 'Team Leads & Officers', icon: '👥', show: IS_AC_USER(user) },
     ],
   },
   {
@@ -124,9 +129,9 @@ const GROUPS = (can, user) => [
       { to: '/bills', label: 'Account & Records', icon: '🧾', show: can('dashboard.view_division') },
       { to: '/enforcement?tab=overview', label: 'Enforcement', icon: '🚔', show: can('dashboard.view_division') },
       { to: '/valuations', label: 'Valuation', icon: '🏷️', show: can('dashboard.view_division', 'valuation.approve') },
-      { to: '/enforcement?tab=discoveries', label: 'Property Discoveries', icon: '📡', show: can('dashboard.view_division', 'discovery.approve') },
+      { to: '/discoveries', label: 'Property Discoveries', icon: '📡', show: can('dashboard.view_division', 'discovery.approve') },
       { to: '/payments', label: 'Payments', icon: '💳', show: can('dashboard.view_division') },
-      { to: '/targets', label: 'Performance', icon: '🎯', show: can('dashboard.view_division') },
+      { to: '/performance?tab=revenue', label: 'Revenue Performance', icon: '🎯', show: can('performance.view') },
     ],
   },
 ]
@@ -160,7 +165,7 @@ function SidebarBody({ user, initial, badges = {}, showDashboard = true }) {
     .filter((g) => g.items.length > 0)
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col h-full min-h-0">
       <div className="px-5 py-5 border-b border-navy-700">
         <div className="flex items-center gap-2">
           <div className="w-10 h-10 rounded-md bg-white/95 grid place-items-center overflow-hidden">
@@ -172,7 +177,7 @@ function SidebarBody({ user, initial, badges = {}, showDashboard = true }) {
           </div>
         </div>
       </div>
-      <nav className="flex-1 p-3 space-y-4 overflow-y-auto">
+      <nav aria-label="Primary navigation" className="flex-1 min-h-0 p-3 space-y-4 overflow-y-auto">
         {showDashboard && can('dashboard.view_own') && <SideLink to="/dashboard" icon="📊" label="Dashboard" />}
         {visible.map((g) => (
           <div key={g.key}>
@@ -185,7 +190,7 @@ function SidebarBody({ user, initial, badges = {}, showDashboard = true }) {
           </div>
         ))}
       </nav>
-      <div className="p-4 border-t border-navy-700">
+      <footer className="shrink-0 p-4 border-t border-navy-700">
         <div className="flex items-center gap-3 mb-3">
           <div className="w-9 h-9 rounded-full bg-navy-600 grid place-items-center font-bold text-white text-sm">{initial}</div>
           <div className="min-w-0">
@@ -197,7 +202,7 @@ function SidebarBody({ user, initial, badges = {}, showDashboard = true }) {
           className="mt-1 w-full py-2 rounded-xl bg-navy-700 hover:bg-navy-600 text-white text-sm transition">
           Log out
         </button>
-      </div>
+      </footer>
     </div>
   )
 }
@@ -298,9 +303,9 @@ export default function Layout() {
   ].filter(Boolean).slice(0, 5)
 
   return (
-    <div className="min-h-screen flex">
+    <div className="h-screen min-h-0 flex overflow-hidden">
       {/* Desktop/tablet static sidebar (lg and up) */}
-      <aside className="hidden lg:flex w-64 bg-navy-800 text-slate-300 flex-col shrink-0">
+      <aside className="hidden lg:sticky lg:top-0 lg:flex lg:h-screen w-64 bg-navy-800 text-slate-300 flex-col shrink-0">
         <SidebarBody user={user} initial={initial} badges={{ '/account/my-tasks': acctBadge, '/ac/tasks': acBadge, '/valuation/tasks': valBadge }} />
       </aside>
 
@@ -318,7 +323,7 @@ export default function Layout() {
         </div>
       )}
 
-      <main className="flex-1 flex flex-col overflow-hidden">
+      <main className="min-h-0 flex-1 flex flex-col overflow-hidden">
         <header className="min-h-14 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 sm:px-6 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <button onClick={() => setNavOpen(true)}

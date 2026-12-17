@@ -19,7 +19,7 @@ const PAYMENT_TONES = {
 }
 
 export default function TasksTab({ presetScope, presetGroup }) {
-  const { can } = useAuth()
+  const { can, user } = useAuth()
   const [rows, setRows] = useState(null)
   const [err, setErr] = useState('')
   const [q, setQ] = useState('')
@@ -27,9 +27,14 @@ export default function TasksTab({ presetScope, presetGroup }) {
   const [group, setGroup] = useState(presetGroup || '')
   const [page, setPage] = useState(1)
   const [drawerId, setDrawerId] = useState(null)
+  const [escalationRequests, setEscalationRequests] = useState([])
+  const [decisionRemarks, setDecisionRemarks] = useState({})
+  const [escalationErr, setEscalationErr] = useState('')
 
-  const canTeam = can('tasks.view_section', 'tasks.view_division')
+  const canTeam = can('tasks.view_section', 'tasks.view_division') || user?.is_team_lead === true
   const canAll = can('tasks.view_division', 'enforcement.view_assignments')
+  const canRequestEscalations = can('enforcement.escalate')
+  const canReviewEscalations = can('enforcement.escalation.approve')
 
   const load = (extra = {}) => {
     // The Enforcement workspace is backend-scoped to enforcement task types,
@@ -41,12 +46,78 @@ export default function TasksTab({ presetScope, presetGroup }) {
   }
   useEffect(() => { load() }, [view, group, page]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const loadEscalationRequests = () => {
+    if (!canRequestEscalations && !canReviewEscalations) return
+    api.get('/enforcement/escalation-requests')
+      .then((r) => setEscalationRequests(unwrap(r).data || []))
+      .catch((ex) => setEscalationErr(errMsg(ex, 'Could not load escalation requests.')))
+  }
+  useEffect(() => { loadEscalationRequests() }, [user?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const decideEscalation = async (request, decision) => {
+    const remarks = (decisionRemarks[request.id] || '').trim()
+    if (decision === 'reject' && !remarks) {
+      setEscalationErr('Decision remarks are required when rejecting an escalation request.')
+      return
+    }
+
+    setEscalationErr('')
+    try {
+      await api.post(`/enforcement/escalation-requests/${request.id}/${decision}`, { remarks: remarks || undefined })
+      setDecisionRemarks((current) => ({ ...current, [request.id]: '' }))
+      loadEscalationRequests()
+      load()
+    } catch (ex) {
+      setEscalationErr(errMsg(ex, 'Could not complete the escalation decision.'))
+    }
+  }
+
   const list = rows?.data || []
 
   const cell = (children) => <td className="px-3 py-2.5 align-middle">{children}</td>
 
   return (
     <div className="space-y-3">
+      {(canRequestEscalations || canReviewEscalations) && (
+        <section className="rounded-2xl border border-amber-200 bg-amber-50/60 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-navy-800">Escalation requests</h2>
+            <Btn tone="white" className="!px-3 !py-1.5" onClick={loadEscalationRequests}>Refresh</Btn>
+          </div>
+          {escalationErr && <ErrorBox error={escalationErr} />}
+          {escalationRequests.length === 0 ? (
+            <p className="text-xs text-slate-500">No submitted escalation requests.</p>
+          ) : escalationRequests.map((request) => (
+            <article key={request.id} className="rounded-xl border border-amber-100 bg-white p-3 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone={request.status === 'approved' ? 'green' : request.status === 'rejected' ? 'red' : 'amber'}>
+                  {request.status}
+                </Badge>
+                <span className="text-xs font-semibold text-navy-800">
+                  {request.task?.task_reference || `Task #${request.task_id}`} · {request.target_status}
+                </span>
+                <span className="text-xs text-slate-500">Submitted by {request.requester?.full_name || 'staff member'}</span>
+              </div>
+              <p className="text-sm text-slate-700">{request.reason}</p>
+              {request.supporting_information && <p className="text-xs text-slate-500">{request.supporting_information}</p>}
+              {request.decision_remarks && <p className="text-xs text-slate-500">Decision: {request.decision_remarks}</p>}
+              {canReviewEscalations && request.status === 'pending' && (
+                <div className="space-y-2">
+                  <Input
+                    placeholder="Decision remarks (required to reject)"
+                    value={decisionRemarks[request.id] || ''}
+                    onChange={(event) => setDecisionRemarks((current) => ({ ...current, [request.id]: event.target.value }))}
+                  />
+                  <div className="flex gap-2">
+                    <Btn onClick={() => decideEscalation(request, 'approve')}>Approve eligible step</Btn>
+                    <Btn tone="danger" onClick={() => decideEscalation(request, 'reject')}>Reject request</Btn>
+                  </div>
+                </div>
+              )}
+            </article>
+          ))}
+        </section>
+      )}
       <div className="flex items-center gap-2 flex-wrap">
         <div className="flex rounded-xl bg-slate-100 p-1">
           <button onClick={() => { setView('mine'); setPage(1) }}
